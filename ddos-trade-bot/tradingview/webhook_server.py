@@ -51,7 +51,7 @@ def create_tradingview_app(
         return {"status": "online", "timestamp": datetime.utcnow().isoformat()}
 
     @app.post("/webhook/tradingview", dependencies=[Depends(limiter.check_rate_limit)])
-    def receive_tradingview_alert(alert: TradingViewAlert):
+    async def receive_tradingview_alert(alert: TradingViewAlert):
         # 1. Constant-time passphrase authentication
         if not verify_passphrase(alert.passphrase, expected_passphrase):
             raise HTTPException(
@@ -64,14 +64,11 @@ def create_tradingview_app(
             f"@ ${alert.price:.2f} (SL: {alert.stop_loss}, TP: {alert.take_profit})"
         )
 
-        # 2. Forward to multi-agent orchestrator queue
+        # 2. Forward to multi-agent orchestrator on the active event loop
         if alert_callback:
             if asyncio.iscoroutinefunction(alert_callback):
-                try:
-                    loop = asyncio.get_running_loop()
-                    loop.create_task(alert_callback(alert))
-                except RuntimeError:
-                    asyncio.run(alert_callback(alert))
+                loop = asyncio.get_running_loop()
+                loop.create_task(alert_callback(alert))
             else:
                 alert_callback(alert)
 

@@ -75,10 +75,42 @@ def parse_arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
+DEFAULT_INSECURE_PASSPHRASES = {
+    "",
+    "thinktank_secure_passphrase",
+    "change_me_to_a_long_random_secret",
+}
+
+
+def resolve_webhook_passphrase(config: dict, mode: str, use_tunnel: bool) -> str:
+    """Resolve TradingView webhook passphrase from environment (preferred) or config.
+
+    Refuses empty or known placeholder values in live or public tunnel modes.
+    """
+    env_passphrase = os.getenv("TRADINGVIEW_WEBHOOK_PASSPHRASE", "").strip()
+    cfg_passphrase = str(config.get("tradingview", {}).get("webhook_passphrase", "")).strip()
+    passphrase = env_passphrase or cfg_passphrase
+
+    if (mode == "live" or use_tunnel) and passphrase in DEFAULT_INSECURE_PASSPHRASES:
+        raise ValueError(
+            "TRADINGVIEW_WEBHOOK_PASSPHRASE must be set to a strong non-default secret "
+            "when running in live mode or with --tunnel enabled."
+        )
+
+    if passphrase in DEFAULT_INSECURE_PASSPHRASES:
+        logger.warning(
+            "TRADINGVIEW_WEBHOOK_PASSPHRASE is unset or placeholder; webhook requests will be rejected."
+        )
+    return passphrase
+
+
 async def run_system(args, config):
     """Asynchronous entry point for the Multi-Agent Trading System."""
+    # Validate webhook passphrase up front before initializing services
+    tv_passphrase = resolve_webhook_passphrase(config, mode=args.mode, use_tunnel=args.tunnel)
+
     # 1. Initialize Orchestrator
-    orchestrator = MultiAgentOrchestrator(config)
+    orchestrator = MultiAgentOrchestrator(config, mode=args.mode)
     await orchestrator.initialize()
 
     # 2. Test Telegram HITL if requested
@@ -125,7 +157,8 @@ async def run_system(args, config):
         hitl_res = await orchestrator.hitl_agent.process({
             "proposal": dummy_proposal,
             "risk_decision": dummy_decision,
-            "current_price": 510.50
+            "current_price": 510.50,
+            "force_hitl": True,
         })
         logger.info(f"Test HITL response received: {hitl_res.status.value if hitl_res else 'None'}")
         return
@@ -151,7 +184,6 @@ async def run_system(args, config):
     # 5. Launch FastAPI Webhook Listener for TradingView
     tv_cfg = config.get("tradingview", {})
     tv_port = int(tv_cfg.get("webhook_port", 8080))
-    tv_passphrase = tv_cfg.get("webhook_passphrase", "thinktank_secure_passphrase")
 
     app = create_tradingview_app(
         expected_passphrase=tv_passphrase,

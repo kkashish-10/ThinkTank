@@ -22,6 +22,7 @@ class TradingViewAlert(BaseModel):
     timeframe: Optional[str] = Field(default="1Day", description="Chart timeframe")
     strategy_name: Optional[str] = Field(default="TradingView_PineScript", description="Name of sending strategy")
     comment: Optional[str] = Field(default=None, description="Custom comment or rationale")
+    bar_timestamp: Optional[str] = Field(default=None, description="Optional ISO bar timestamp for idempotency deduplication")
 
     def to_order_side(self) -> OrderSide:
         """Map action string to OrderSide enum."""

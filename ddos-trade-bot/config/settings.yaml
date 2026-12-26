@@ -33,7 +33,7 @@ tradingview:
   webhook_host: "0.0.0.0"
   webhook_port: 8080
   webhook_path: "/webhook/tradingview"
-  webhook_passphrase: "thinktank_secure_passphrase"
+  webhook_passphrase: ""                  # Set TRADINGVIEW_WEBHOOK_PASSPHRASE in .env (never commit secrets)
   allow_pine_signals: true                # Ingest alerts from TradingView Pine Script strategies
   sync_alpaca_paper_ui: true              # Connect Alpaca Paper account directly to TradingView panel
 
