@@ -62,6 +62,10 @@ class HITLGatewayAgent(BaseAgent):
         """Start async Telegram polling."""
         await self.gateway.initialize()
 
+    async def notify(self, text: str) -> bool:
+        """Send a proactive HTML notification via the Telegram gateway."""
+        return await self.gateway.send_notification(text)
+
     async def process(self, context: Dict[str, Any]) -> Optional[HITLDecision]:
         """Dispatch approval request to Telegram or auto-approve per mode policy."""
         proposal: TradeProposal = context.get("proposal")

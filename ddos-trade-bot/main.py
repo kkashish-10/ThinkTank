@@ -13,6 +13,7 @@ Usage:
 
 import argparse
 import asyncio
+import html
 import logging
 import os
 import sys
@@ -200,11 +201,24 @@ async def run_system(args, config):
     server_config = uvicorn.Config(app=app, host="0.0.0.0", port=tv_port, log_level="warning")
     server = uvicorn.Server(server_config)
 
+    alpaca_connected = bool(getattr(orchestrator.alpaca_client, "is_configured", False))
+    await orchestrator.hitl_agent.notify(
+        f"🚀 <b>Trading Bot Started</b>\n"
+        f"• <b>Mode</b>: <code>{html.escape(args.mode)}</code>\n"
+        f"• <b>Alpaca Connected</b>: <code>{alpaca_connected}</code>\n"
+        f"• <b>Webhook Port</b>: <code>{tv_port}</code>\n"
+        f"Send /help for available commands."
+    )
+
     try:
         await server.serve()
     finally:
         if tunnel_mgr:
             tunnel_mgr.stop()
+        await orchestrator.hitl_agent.notify(
+            f"🛑 <b>Trading Bot Shutting Down</b>\n"
+            f"• <b>Mode</b>: <code>{html.escape(args.mode)}</code>"
+        )
         await orchestrator.hitl_agent.gateway.shutdown()
         logger.info("System safely shut down.")
 
