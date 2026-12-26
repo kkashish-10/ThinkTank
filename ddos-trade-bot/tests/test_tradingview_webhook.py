@@ -30,6 +30,39 @@ def test_alert_side_mapping():
     )
     assert alert_short.to_order_side() == OrderSide.SHORT
 
+    alert_exit = TradingViewAlert(
+        passphrase="key",
+        ticker=" spy ",
+        action="EXIT",
+        price=501.0
+    )
+    assert alert_exit.ticker == "SPY"
+    assert alert_exit.to_order_side() == OrderSide.SELL
+
+    alert_close = TradingViewAlert(
+        passphrase="key",
+        ticker="SPY",
+        action="close",
+        price=501.0
+    )
+    assert alert_close.to_order_side() == OrderSide.SELL
+
+    with pytest.raises(ValueError):
+        TradingViewAlert(
+            passphrase="key",
+            ticker="SPY",
+            action="unknown_action",
+            price=501.0
+        )
+
+    with pytest.raises(ValueError):
+        TradingViewAlert(
+            passphrase="key",
+            ticker="   ",
+            action="BUY",
+            price=501.0
+        )
+
 
 def test_rate_limiter_exceeded():
     limiter = WebhookRateLimiter(max_requests_per_minute=2)
@@ -51,6 +84,8 @@ def test_rate_limiter_exceeded():
 
 
 def test_endpoint_logic_direct():
+    import asyncio
+
     received_alerts = []
 
     def mock_callback(alert):
@@ -74,7 +109,7 @@ def test_endpoint_logic_direct():
         price=185.0
     )
     with pytest.raises(HTTPException) as exc_info:
-        endpoint_func(bad_alert)
+        asyncio.run(endpoint_func(bad_alert))
     assert exc_info.value.status_code == 401
 
     # 2. Test authorized attempt
@@ -84,7 +119,32 @@ def test_endpoint_logic_direct():
         action="BUY",
         price=185.50
     )
-    res = endpoint_func(good_alert)
+    res = asyncio.run(endpoint_func(good_alert))
     assert res["status"] == "accepted"
     assert len(received_alerts) == 1
     assert received_alerts[0].ticker == "AAPL"
+
+
+def test_async_callback_scheduled_on_same_event_loop():
+    import asyncio
+
+    callback_loops = []
+
+    async def async_callback(alert):
+        callback_loops.append(asyncio.get_running_loop())
+
+    app = create_tradingview_app(expected_passphrase="my_secret_token", alert_callback=async_callback)
+    endpoint_func = next(r.endpoint for r in app.routes if getattr(r, "path", None) == "/webhook/tradingview")
+
+    alert = TradingViewAlert(passphrase="my_secret_token", ticker="SPY", action="BUY", price=500.0)
+
+    async def _run():
+        main_loop = asyncio.get_running_loop()
+        res = await endpoint_func(alert)
+        await asyncio.sleep(0)
+        return main_loop, res
+
+    main_loop, res = asyncio.run(_run())
+    assert res["status"] == "accepted"
+    assert callback_loops == [main_loop]
+

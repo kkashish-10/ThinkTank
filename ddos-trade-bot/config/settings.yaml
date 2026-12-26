@@ -22,7 +22,7 @@ hitl:
   approval_timeout_seconds: 300           # 5 minutes to approve before auto-expiration
   timeout_action: reject                  # 'reject' or 'hold' on timeout
   max_slippage_pct: 0.003                 # 0.3% max price drift during HITL window before aborting
-  require_confirmation_for_paper: false   # Auto-execute in paper if true, or require tap
+  require_confirmation_for_paper: false   # Auto-execute in paper if false; require Telegram tap if true
   require_confirmation_for_live: true     # ALWAYS require manual button press for live trades
   telegram:
     poll_interval_seconds: 2
@@ -33,7 +33,7 @@ tradingview:
   webhook_host: "0.0.0.0"
   webhook_port: 8080
   webhook_path: "/webhook/tradingview"
-  webhook_passphrase: "thinktank_secure_passphrase"
+  webhook_passphrase: ""                  # Set TRADINGVIEW_WEBHOOK_PASSPHRASE in .env (never commit secrets)
   allow_pine_signals: true                # Ingest alerts from TradingView Pine Script strategies
   sync_alpaca_paper_ui: true              # Connect Alpaca Paper account directly to TradingView panel
 

@@ -59,6 +59,15 @@ class CIOPortfolioAgent(BaseAgent):
             self.logger.warning("Macro event blackout active: CIO declining new positions")
             return None
 
+        # 1b. Guard SELL/EXIT/CLOSE signals (no close-position execution path yet)
+        if tech.direction == OrderSide.SELL:
+            self.logger.warning(
+                "Declining %s signal for %s: position-closing SELL/EXIT handling is not yet implemented.",
+                tech.direction.value,
+                tech.symbol,
+            )
+            return None
+
         # 2. Consensus Score Calculation
         # Confidence in regime (0..1) + Technical conviction (0..1)
         macro_score = 0.5 if not macro else (1.0 if macro.bias == MacroBias.RISK_ON else (0.2 if macro.bias == MacroBias.RISK_OFF else 0.5))

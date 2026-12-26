@@ -68,8 +68,9 @@ secrets.yaml
 logs/
 *.log
 
-# Data
-data/
+# Data (keep Python package source tracked; ignore runtime snapshots/artifacts)
+data/*
+!data/*.py
 *.db
 *.sqlite
 *.sqlite3

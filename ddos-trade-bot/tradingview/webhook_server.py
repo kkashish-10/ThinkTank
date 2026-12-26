@@ -45,13 +45,21 @@ def create_tradingview_app(
     """Create FastAPI application for TradingView webhooks."""
     app = FastAPI(title="TradingView Webhook Gateway", docs_url=None, redoc_url=None)
     limiter = WebhookRateLimiter(max_requests_per_minute=30)
+    background_tasks: set[asyncio.Task] = set()
+
+    def _on_task_done(task: asyncio.Task) -> None:
+        background_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error("Unhandled exception in TradingView alert callback: %s", exc, exc_info=exc)
 
     @app.get("/health")
     def health_check():
         return {"status": "online", "timestamp": datetime.utcnow().isoformat()}
 
     @app.post("/webhook/tradingview", dependencies=[Depends(limiter.check_rate_limit)])
-    def receive_tradingview_alert(alert: TradingViewAlert):
+    async def receive_tradingview_alert(alert: TradingViewAlert):
         # 1. Constant-time passphrase authentication
         if not verify_passphrase(alert.passphrase, expected_passphrase):
             raise HTTPException(
@@ -64,14 +72,13 @@ def create_tradingview_app(
             f"@ ${alert.price:.2f} (SL: {alert.stop_loss}, TP: {alert.take_profit})"
         )
 
-        # 2. Forward to multi-agent orchestrator queue
+        # 2. Forward to multi-agent orchestrator on the active event loop
         if alert_callback:
             if asyncio.iscoroutinefunction(alert_callback):
-                try:
-                    loop = asyncio.get_running_loop()
-                    loop.create_task(alert_callback(alert))
-                except RuntimeError:
-                    asyncio.run(alert_callback(alert))
+                loop = asyncio.get_running_loop()
+                task = loop.create_task(alert_callback(alert))
+                background_tasks.add(task)
+                task.add_done_callback(_on_task_done)
             else:
                 alert_callback(alert)
 

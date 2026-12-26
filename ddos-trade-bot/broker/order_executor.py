@@ -48,6 +48,14 @@ class OrderExecutor:
             logger.warning("Final shares is 0 after HITL scaling; aborting order")
             return {"status": "aborted", "reason": "0 shares after scaling"}
 
+        # Reject close-position SELL consistently across both mock and live modes
+        if proposal.side == OrderSide.SELL:
+            logger.warning(
+                "Rejecting SELL order for %s: close-position handling is not yet implemented (use SHORT for short entries).",
+                proposal.symbol,
+            )
+            return {"status": "rejected", "reason": "Position-closing SELL orders are not yet supported"}
+
         symbol = proposal.symbol
         side = AlpacaSide.BUY if proposal.side == OrderSide.BUY else AlpacaSide.SELL
 
