@@ -20,9 +20,10 @@ class HITLGatewayAgent(BaseAgent):
         super().__init__(name="HITLGatewayAgent", config=config)
         self.mode = mode.lower()
 
-        hitl_cfg = self.config.get("hitl", {})
+        hitl_cfg = self.config.get("hitl") or {}
         timeout_seconds = int(hitl_cfg.get("approval_timeout_seconds", 300))
         max_slippage = float(hitl_cfg.get("max_slippage_pct", 0.003))
+        poll_interval = float((hitl_cfg.get("telegram") or {}).get("poll_interval_seconds", 2.0))
         self.require_confirmation_for_paper = bool(hitl_cfg.get("require_confirmation_for_paper", False))
         # Always require manual confirmation in live trading mode
         self.require_confirmation_for_live = True
@@ -36,6 +37,7 @@ class HITLGatewayAgent(BaseAgent):
             timeout_seconds=timeout_seconds,
             max_slippage_pct=max_slippage,
             allow_auto_mock=(self.mode != "live"),
+            poll_interval_seconds=poll_interval,
         )
 
     def requires_confirmation(self, force_hitl: bool = False) -> bool:

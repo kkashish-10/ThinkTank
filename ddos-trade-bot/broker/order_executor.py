@@ -94,7 +94,15 @@ class OrderExecutor:
                     "side": "BUY"
                 }
 
-            # 2. Direct Short Order Handling
+            # 2. Reject close-position SELL until dedicated position-close path is implemented
+            if proposal.side == OrderSide.SELL:
+                logger.warning(
+                    "Rejecting SELL order for %s: close-position handling is not yet implemented (use SHORT for short entries).",
+                    symbol,
+                )
+                return {"status": "rejected", "reason": "Position-closing SELL orders are not yet supported"}
+
+            # 3. Direct Short Order Handling
             else:
                 # Check easy-to-borrow
                 asset = self.client.get_asset(symbol)

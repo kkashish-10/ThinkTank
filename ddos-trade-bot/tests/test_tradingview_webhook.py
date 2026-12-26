@@ -32,10 +32,11 @@ def test_alert_side_mapping():
 
     alert_exit = TradingViewAlert(
         passphrase="key",
-        ticker="SPY",
+        ticker=" spy ",
         action="EXIT",
         price=501.0
     )
+    assert alert_exit.ticker == "SPY"
     assert alert_exit.to_order_side() == OrderSide.SELL
 
     alert_close = TradingViewAlert(
@@ -46,14 +47,21 @@ def test_alert_side_mapping():
     )
     assert alert_close.to_order_side() == OrderSide.SELL
 
-    alert_invalid = TradingViewAlert(
-        passphrase="key",
-        ticker="SPY",
-        action="unknown_action",
-        price=501.0
-    )
     with pytest.raises(ValueError):
-        alert_invalid.to_order_side()
+        TradingViewAlert(
+            passphrase="key",
+            ticker="SPY",
+            action="unknown_action",
+            price=501.0
+        )
+
+    with pytest.raises(ValueError):
+        TradingViewAlert(
+            passphrase="key",
+            ticker="   ",
+            action="BUY",
+            price=501.0
+        )
 
 
 def test_rate_limiter_exceeded():

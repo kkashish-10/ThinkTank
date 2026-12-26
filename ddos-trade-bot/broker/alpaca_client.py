@@ -2,11 +2,12 @@
 
 Wraps alpaca-py TradingClient and StockHistoricalDataClient for account info,
 positions, asset checks, latest prices, and historical/latest OHLCV bars.
-Supports both paper trading and live trading modes.
+Supports both paper trading and live trading modes with thread-safe data calls.
 """
 
 import logging
 import os
+import threading
 from datetime import datetime, timedelta
 from typing import Any, List, Optional, Union
 
@@ -59,6 +60,17 @@ def _parse_timeframe(timeframe: Union[str, TimeFrame]) -> TimeFrame:
     raise ValueError(f"Unsupported timeframe: {timeframe}")
 
 
+def _estimate_lookback_days(tf: TimeFrame, limit: int) -> int:
+    """Scale lookback window by timeframe unit so intraday queries stay compact."""
+    unit = tf.unit
+    if unit == TimeFrameUnit.Minute:
+        # ~390 trading minutes/day; pad generously for weekends/holidays
+        return max((limit // 200) + 5, 5)
+    if unit == TimeFrameUnit.Hour:
+        return max((limit // 4) + 5, 10)
+    return max(limit * 2, 10)
+
+
 def _to_datetime(value: Optional[Union[datetime, str]]) -> Optional[datetime]:
     """Parse ISO string timestamps into datetime objects."""
     if value is None or isinstance(value, datetime):
@@ -89,9 +101,6 @@ class AlpacaClient:
         """
         self.api_key = api_key if api_key is not None else os.getenv("ALPACA_API_KEY", "")
         self.secret_key = secret_key if secret_key is not None else os.getenv("ALPACA_SECRET_KEY", "")
-        self.data_feed = _parse_data_feed(
-            data_feed if data_feed is not None else os.getenv("ALPACA_DATA_FEED")
-        )
 
         if paper_trading is None:
             self.paper_trading = os.getenv("ALPACA_PAPER", "true").strip().lower() not in (
@@ -102,12 +111,19 @@ class AlpacaClient:
 
         self.trading_client: Optional[TradingClient] = None
         self.data_client: Optional[StockHistoricalDataClient] = None
+        self.data_feed: Optional[DataFeed] = None
+        self._data_lock = threading.Lock()
 
         if _is_placeholder(self.api_key) or _is_placeholder(self.secret_key):
             logger.warning(
                 "Alpaca API credentials not configured; AlpacaClient initialized in offline/dry-run mode"
             )
             return
+
+        # Parse/validate ALPACA_DATA_FEED only when credentials are configured
+        self.data_feed = _parse_data_feed(
+            data_feed if data_feed is not None else os.getenv("ALPACA_DATA_FEED")
+        )
 
         self.trading_client = TradingClient(
             api_key=self.api_key,
@@ -142,7 +158,7 @@ class AlpacaClient:
         """Fetch asset metadata (including easy-to-borrow flag)."""
         if not self.trading_client:
             raise RuntimeError("Alpaca trading client is not configured")
-        return self.trading_client.get_asset(symbol)
+        return self.trading_client.get_asset(symbol.strip().upper())
 
     def get_bars(
         self,
@@ -156,20 +172,22 @@ class AlpacaClient:
         if not self.data_client:
             raise RuntimeError("Alpaca data client is not configured")
 
+        normalized_symbol = symbol.strip().upper()
         tf = _parse_timeframe(timeframe)
         start_dt = _to_datetime(start)
         end_dt = _to_datetime(end)
         sort_order = Sort.ASC
 
-        # When fetching latest bars (limit without start), request DESC so Alpaca
-        # returns the newest bars instead of the oldest bars in the lookback window.
+        # When fetching latest bars (limit without start), anchor relative to end_dt
+        # (if provided) and request DESC so Alpaca returns the newest N bars.
         if start_dt is None and limit is not None:
-            lookback_days = max(int(limit) * 2, 10)
-            start_dt = datetime.utcnow() - timedelta(days=lookback_days)
+            lookback_days = _estimate_lookback_days(tf, int(limit))
+            anchor = end_dt if end_dt is not None else datetime.utcnow()
+            start_dt = anchor - timedelta(days=lookback_days)
             sort_order = Sort.DESC
 
         req_kwargs = {
-            "symbol_or_symbols": symbol,
+            "symbol_or_symbols": normalized_symbol,
             "timeframe": tf,
             "start": start_dt,
             "end": end_dt,
@@ -180,13 +198,18 @@ class AlpacaClient:
             req_kwargs["feed"] = self.data_feed
 
         request = StockBarsRequest(**req_kwargs)
-        bar_set = self.data_client.get_stock_bars(request)
+        with self._data_lock:
+            bar_set = self.data_client.get_stock_bars(request)
         df = bar_set.df
         if df is None or df.empty:
             return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
 
         if isinstance(df.index, pd.MultiIndex):
-            df = df.xs(symbol, level=0) if symbol in df.index.get_level_values(0) else df.reset_index(level=0, drop=True)
+            level0 = df.index.get_level_values(0)
+            if normalized_symbol in level0:
+                df = df.xs(normalized_symbol, level=0)
+            else:
+                return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
 
         cols = [c for c in ("open", "high", "low", "close", "volume") if c in df.columns]
         # Always restore ascending chronological order for causal feature computation
@@ -206,9 +229,15 @@ class AlpacaClient:
         if not self.data_client:
             return None
 
-        request = StockLatestTradeRequest(symbol_or_symbols=symbol)
-        trades = self.data_client.get_stock_latest_trade(request)
-        trade = trades.get(symbol)
+        normalized_symbol = symbol.strip().upper()
+        req_kwargs: dict[str, Any] = {"symbol_or_symbols": normalized_symbol}
+        if self.data_feed is not None:
+            req_kwargs["feed"] = self.data_feed
+
+        request = StockLatestTradeRequest(**req_kwargs)
+        with self._data_lock:
+            trades = self.data_client.get_stock_latest_trade(request)
+        trade = trades.get(normalized_symbol)
         if trade is None:
             return None
         price = float(trade.price)

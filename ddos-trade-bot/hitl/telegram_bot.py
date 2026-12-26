@@ -36,16 +36,17 @@ class TelegramHITLGateway:
         timeout_seconds: int = 300,
         max_slippage_pct: float = 0.003,
         allow_auto_mock: bool = True,
+        poll_interval_seconds: float = 2.0,
     ):
         self.bot_token = (bot_token or "").strip()
         self.chat_id = str(chat_id or "").strip()
         self.timeout_seconds = timeout_seconds
         self.max_slippage_pct = max_slippage_pct
         self.allow_auto_mock = allow_auto_mock
+        self.poll_interval_seconds = float(poll_interval_seconds)
 
         self.app: Optional[Application] = None
         self.pending_futures: Dict[str, asyncio.Future] = {}
-        self.proposals: Dict[str, TradeProposal] = {}
         self._is_running = False
 
     async def initialize(self) -> None:
@@ -59,14 +60,19 @@ class TelegramHITLGateway:
             logger.warning("Telegram bot credentials not configured; HITL gateway running in mock/auto mode")
             return
 
-        self.app = Application.builder().token(self.bot_token).build()
-        self.app.add_handler(CallbackQueryHandler(self._handle_callback))
-        await self.app.initialize()
-        await self.app.start()
-        # Await start_polling so invalid tokens / polling conflicts surface immediately
-        await self.app.updater.start_polling(poll_interval=2.0)
-        self._is_running = True
-        logger.info("Telegram HITL Gateway initialized and polling for callbacks.")
+        app = Application.builder().token(self.bot_token).build()
+        app.add_handler(CallbackQueryHandler(self._handle_callback))
+        self.app = app
+        try:
+            await app.initialize()
+            await app.start()
+            # Await start_polling so invalid tokens / polling conflicts surface immediately
+            await app.updater.start_polling(poll_interval=self.poll_interval_seconds)
+            self._is_running = True
+            logger.info("Telegram HITL Gateway initialized and polling for callbacks.")
+        except Exception:
+            await self.shutdown()
+            raise
 
     def format_proposal_message(self, proposal: TradeProposal, decision: RiskDecision) -> str:
         """Build HTML-escaped proposal card safe for arbitrary thesis/symbol strings."""
@@ -166,7 +172,6 @@ class TelegramHITLGateway:
         loop = asyncio.get_running_loop()
         future = loop.create_future()
         self.pending_futures[proposal.proposal_id] = future
-        self.proposals[proposal.proposal_id] = proposal
 
         keyboard = [
             [
@@ -259,7 +264,6 @@ class TelegramHITLGateway:
             )
         finally:
             self.pending_futures.pop(proposal.proposal_id, None)
-            self.proposals.pop(proposal.proposal_id, None)
 
     async def _handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle inline button callbacks after verifying sender authorization."""
@@ -284,13 +288,15 @@ class TelegramHITLGateway:
         if not future or future.done():
             return
 
+        user_id = getattr(getattr(query, "from_user", None), "id", None)
+
         if action == "app":
             future.set_result(HITLDecision(
                 proposal_id=proposal_id,
                 status=HITLStatus.APPROVED,
                 scale_factor=1.0,
                 decided_by="USER",
-                user_id=query.from_user.id,
+                user_id=user_id,
             ))
         elif action == "hlf":
             future.set_result(HITLDecision(
@@ -298,7 +304,7 @@ class TelegramHITLGateway:
                 status=HITLStatus.HALF_SIZE,
                 scale_factor=0.5,
                 decided_by="USER",
-                user_id=query.from_user.id,
+                user_id=user_id,
             ))
         elif action == "rej":
             future.set_result(HITLDecision(
@@ -306,13 +312,33 @@ class TelegramHITLGateway:
                 status=HITLStatus.REJECTED,
                 scale_factor=0.0,
                 decided_by="USER",
-                user_id=query.from_user.id,
+                user_id=user_id,
             ))
 
     async def shutdown(self) -> None:
-        """Gracefully stop updater and bot."""
-        if self.app and self._is_running:
-            await self.app.updater.stop()
-            await self.app.stop()
-            await self.app.shutdown()
+        """Gracefully stop updater and bot even if startup partially failed."""
+        app = self.app
+        if app is None:
             self._is_running = False
+            return
+
+        try:
+            updater = getattr(app, "updater", None)
+            if updater is not None and getattr(updater, "running", False):
+                await updater.stop()
+        except Exception as exc:
+            logger.warning("Error stopping Telegram updater: %s", exc)
+        finally:
+            try:
+                if getattr(app, "running", False):
+                    await app.stop()
+            except Exception as exc:
+                logger.warning("Error stopping Telegram app: %s", exc)
+            finally:
+                try:
+                    await app.shutdown()
+                except Exception as exc:
+                    logger.warning("Error shutting down Telegram app: %s", exc)
+                finally:
+                    self._is_running = False
+                    self.app = None

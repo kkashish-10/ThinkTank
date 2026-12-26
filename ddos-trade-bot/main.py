@@ -90,7 +90,7 @@ def resolve_webhook_passphrase(config: dict, mode: str, use_tunnel: bool) -> str
     webhook requests are genuinely rejected.
     """
     env_passphrase = os.getenv("TRADINGVIEW_WEBHOOK_PASSPHRASE", "").strip()
-    raw_cfg = config.get("tradingview", {}).get("webhook_passphrase")
+    raw_cfg = (config.get("tradingview") or {}).get("webhook_passphrase")
     cfg_passphrase = str(raw_cfg).strip() if raw_cfg is not None else ""
     passphrase = env_passphrase or cfg_passphrase
 
@@ -183,12 +183,12 @@ async def run_system(args, config):
     # 4. Optional Cloudflare Tunnel launch
     tunnel_mgr = None
     if args.tunnel:
-        tv_port = int(config.get("tradingview", {}).get("webhook_port", 8080))
+        tv_port = int((config.get("tradingview") or {}).get("webhook_port", 8080))
         tunnel_mgr = TunnelManager(local_port=tv_port)
         tunnel_mgr.start_cloudflare_tunnel()
 
     # 5. Launch FastAPI Webhook Listener for TradingView
-    tv_cfg = config.get("tradingview", {})
+    tv_cfg = config.get("tradingview") or {}
     tv_port = int(tv_cfg.get("webhook_port", 8080))
 
     app = create_tradingview_app(

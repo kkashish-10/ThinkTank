@@ -7,6 +7,7 @@ cycle from sensing to Telegram HITL and Alpaca execution.
 
 import asyncio
 import logging
+import threading
 from collections import OrderedDict
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional, Tuple
@@ -45,6 +46,17 @@ from tradingview.alert_parser import TradingViewAlert
 logger = logging.getLogger(__name__)
 
 
+def _parse_bool(value: Any, default: bool = True) -> bool:
+    """Safely parse YAML booleans including string forms like 'false'."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no", "")
+    return bool(value)
+
+
 class MultiAgentOrchestrator:
     """Master workflow coordinator for the multi-agent trading system."""
 
@@ -63,8 +75,8 @@ class MultiAgentOrchestrator:
         if alpaca_client is not None:
             self.alpaca_client = alpaca_client
         else:
-            broker_cfg = self.config.get("broker", {})
-            cfg_paper = bool(broker_cfg.get("paper_trading", True))
+            broker_cfg = self.config.get("broker") or {}
+            cfg_paper = _parse_bool(broker_cfg.get("paper_trading", True), default=True)
             if self.mode == "paper" and not cfg_paper:
                 raise ValueError(
                     "Refusing to start in --mode paper while broker.paper_trading is false "
@@ -76,11 +88,11 @@ class MultiAgentOrchestrator:
         trading_client = getattr(self.alpaca_client, "trading_client", None)
         self.data_fetcher = data_fetcher or MarketDataFetcher(self.alpaca_client)
         self.feature_engineer = feature_engineer or FeatureEngineer(
-            volatility_window=int(self.config.get("hmm", {}).get("volatility_window", 20))
+            volatility_window=int((self.config.get("hmm") or {}).get("volatility_window", 20))
         )
 
         # Core components wired to real TradingClient when configured
-        self.risk_manager = RiskManager(config=self.config.get("risk", {}))
+        self.risk_manager = RiskManager(config=self.config.get("risk") or {})
         self.position_tracker = PositionTracker(client=trading_client)
         self.order_executor = OrderExecutor(trading_client=trading_client)
 
@@ -111,8 +123,9 @@ class MultiAgentOrchestrator:
         self.idempotency_ttl_seconds: int = 86400
         self.max_idempotency_keys: int = 10000
 
-        # Cached HMM feature frame per symbol
+        # Thread-safe cached HMM feature frame per symbol
         self._hmm_feature_cache: Dict[str, pd.DataFrame] = {}
+        self._feature_cache_lock = threading.Lock()
         self._hmm_trained: bool = False
 
     async def initialize(self) -> None:
@@ -131,8 +144,27 @@ class MultiAgentOrchestrator:
         logger.info("MultiAgentOrchestrator online.")
 
     def _reconcile_sync(self) -> None:
-        """Run synchronous broker reconciliation safely inside a worker thread."""
+        """Run broker reconciliation inside a worker thread."""
         asyncio.run(self.position_tracker.reconcile_with_alpaca())
+
+    def _execute_sync(
+        self,
+        proposal: TradeProposal,
+        risk_decision: RiskDecision,
+        hitl_decision: HITLDecision,
+    ) -> Dict[str, Any]:
+        """Run blocking order submission inside a worker thread."""
+        return asyncio.run(
+            self.execution_agent.process({
+                "proposal": proposal,
+                "risk_decision": risk_decision,
+                "hitl_decision": hitl_decision,
+            })
+        )
+
+    def _supervise_sync(self) -> Any:
+        """Run blocking supervisor reconciliation inside a worker thread."""
+        return asyncio.run(self.supervisor_agent.process({}))
 
     def train_hmm(self, symbol: Optional[str] = None, lookback_days: int = 450) -> bool:
         """Fetch real historical bars from Alpaca and train the HMM regime detector."""
@@ -140,8 +172,9 @@ class MultiAgentOrchestrator:
             logger.info("Skipping HMM training: Alpaca data client not configured.")
             return False
 
-        broker_cfg = self.config.get("broker", {})
-        target_symbol = (symbol or (broker_cfg.get("symbols") or ["SPY"])[0]).upper()
+        broker_cfg = self.config.get("broker") or {}
+        raw_symbol = symbol or (broker_cfg.get("symbols") or ["SPY"])[0]
+        target_symbol = raw_symbol.strip().upper()
         timeframe = broker_cfg.get("timeframe", "1Day")
         end_date = datetime.utcnow()
         start_date = end_date - timedelta(days=lookback_days)
@@ -164,7 +197,8 @@ class MultiAgentOrchestrator:
                 return False
 
             self.quant_agent.train(features)
-            self._hmm_feature_cache[target_symbol] = features
+            with self._feature_cache_lock:
+                self._hmm_feature_cache[target_symbol] = features
             self._hmm_trained = True
             logger.info("HMM trained on %d real bars for %s.", len(features), target_symbol)
             return True
@@ -174,9 +208,10 @@ class MultiAgentOrchestrator:
 
     def _get_hmm_features(self, symbol: str) -> Optional[pd.DataFrame]:
         """Retrieve latest real HMM feature matrix for symbol, falling back to benchmark cache."""
-        normalized_symbol = symbol.upper()
-        timeframe = self.config.get("broker", {}).get("timeframe", "1Day")
-        min_bars = max(int(self.config.get("hmm", {}).get("volatility_window", 20)) * 2, 40)
+        normalized_symbol = symbol.strip().upper()
+        broker_cfg = self.config.get("broker") or {}
+        timeframe = broker_cfg.get("timeframe", "1Day")
+        min_bars = max(int((self.config.get("hmm") or {}).get("volatility_window", 20)) * 2, 40)
 
         if getattr(self.alpaca_client, "is_configured", False):
             try:
@@ -188,20 +223,22 @@ class MultiAgentOrchestrator:
                     feats = self.feature_engineer.compute_hmm_features(bars)
                     is_valid, _ = self.feature_engineer.validate_features(feats)
                     if is_valid:
-                        self._hmm_feature_cache[normalized_symbol] = feats
+                        with self._feature_cache_lock:
+                            self._hmm_feature_cache[normalized_symbol] = feats
                         return feats
             except Exception as exc:
                 logger.warning("Unable to fetch latest bars for HMM (%s): %s", normalized_symbol, exc)
 
-        if normalized_symbol in self._hmm_feature_cache:
-            return self._hmm_feature_cache[normalized_symbol]
+        with self._feature_cache_lock:
+            if normalized_symbol in self._hmm_feature_cache:
+                return self._hmm_feature_cache[normalized_symbol]
 
-        benchmark = (self.config.get("broker", {}).get("symbols") or ["SPY"])[0].upper()
-        if benchmark in self._hmm_feature_cache:
-            logger.warning(
-                "Using benchmark (%s) HMM features as fallback for %s.", benchmark, normalized_symbol
-            )
-            return self._hmm_feature_cache[benchmark]
+            benchmark = (broker_cfg.get("symbols") or ["SPY"])[0].strip().upper()
+            if benchmark in self._hmm_feature_cache:
+                logger.warning(
+                    "Using benchmark (%s) HMM features as fallback for %s.", benchmark, normalized_symbol
+                )
+                return self._hmm_feature_cache[benchmark]
         return None
 
     def _get_live_price(self, symbol: str) -> Optional[float]:
@@ -210,8 +247,8 @@ class MultiAgentOrchestrator:
         Returns None when unavailable so the HITL drift guard fails closed
         instead of silently computing 0.0% drift against the stale alert price.
         """
-        normalized_symbol = symbol.upper()
-        timeframe = self.config.get("broker", {}).get("timeframe", "1Day")
+        normalized_symbol = symbol.strip().upper()
+        timeframe = (self.config.get("broker") or {}).get("timeframe", "1Day")
         if not getattr(self.alpaca_client, "is_configured", False):
             return None
         try:
@@ -227,7 +264,7 @@ class MultiAgentOrchestrator:
         idempotency_cutoff = now - timedelta(seconds=self.idempotency_ttl_seconds)
         while self.seen_idempotency_keys:
             oldest_key, oldest_ts = next(iter(self.seen_idempotency_keys.items()))
-            if oldest_ts < idempotency_cutoff or len(self.seen_idempotency_keys) > self.max_idempotency_keys:
+            if oldest_ts < idempotency_cutoff or len(self.seen_idempotency_keys) >= self.max_idempotency_keys:
                 self.seen_idempotency_keys.pop(oldest_key, None)
             else:
                 break
@@ -240,7 +277,7 @@ class MultiAgentOrchestrator:
     def _compute_idempotency_key(self, alert: TradingViewAlert) -> str:
         """Compute normalized idempotency key from symbol, side, and bar timestamp."""
         bar_ts = alert.bar_timestamp or datetime.utcnow().strftime("%Y-%m-%dT%H:%M")
-        return f"{alert.ticker.upper()}_{alert.to_order_side().value}_{bar_ts}"
+        return f"{alert.ticker.strip().upper()}_{alert.to_order_side().value}_{bar_ts}"
 
     def _is_duplicate_or_debounced(self, alert: TradingViewAlert) -> Optional[str]:
         """Check idempotency key and 60-second (symbol, side) debounce window."""
@@ -251,7 +288,7 @@ class MultiAgentOrchestrator:
         if idempotency_key in self.seen_idempotency_keys:
             return f"idempotency_key:{idempotency_key}"
 
-        debounce_key = (alert.ticker.upper(), alert.to_order_side())
+        debounce_key = (alert.ticker.strip().upper(), alert.to_order_side())
         last_time = self.symbol_debounce_cache.get(debounce_key)
         if last_time and (now - last_time).total_seconds() < self.debounce_seconds:
             return "debounce_filter"
@@ -262,7 +299,7 @@ class MultiAgentOrchestrator:
 
     async def process_external_tv_alert(self, alert: TradingViewAlert) -> Optional[Dict[str, Any]]:
         """Process an inbound TradingView alert webhook through the agent pipeline."""
-        symbol = alert.ticker.upper()
+        symbol = alert.ticker.strip().upper()
         logger.info("Orchestrator received TradingView alert for %s (%s)", symbol, alert.action.upper())
 
         # 1. Idempotency & 60-second (symbol, side) deduplication check
@@ -333,7 +370,6 @@ class MultiAgentOrchestrator:
             }
 
         # 8. Telegram HITL Gateway with live post-approval price-drift fetcher
-        # Always release reserved capital if HITL raises before execution begins.
         try:
             hitl_decision: Optional[HITLDecision] = await self.hitl_agent.process({
                 "proposal": proposal,
@@ -346,20 +382,17 @@ class MultiAgentOrchestrator:
             raise
 
         if not hitl_decision or hitl_decision.status not in (HITLStatus.APPROVED, HITLStatus.HALF_SIZE):
-            # User rejected, timed out, or aborted on drift -> Release capital lock
             self.risk_manager.release_capital(proposal.proposal_id)
             return {
                 "status": "rejected_by_hitl",
                 "details": hitl_decision.status.value if hitl_decision else "unknown",
             }
 
-        # 9. Broker Execution (ExecutionAgent releases capital lock in its finally block)
-        exec_result = await self.execution_agent.process({
-            "proposal": proposal,
-            "risk_decision": risk_decision,
-            "hitl_decision": hitl_decision,
-        })
+        # 9. Broker Execution (offloaded from event loop; ExecutionAgent releases capital lock)
+        exec_result = await asyncio.to_thread(
+            self._execute_sync, proposal, risk_decision, hitl_decision
+        )
 
-        # 10. Update positions and state
-        await self.supervisor_agent.process({})
+        # 10. Update positions and state (offloaded from event loop)
+        await asyncio.to_thread(self._supervise_sync)
         return exec_result
