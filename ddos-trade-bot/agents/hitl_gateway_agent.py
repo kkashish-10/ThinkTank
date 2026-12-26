@@ -52,8 +52,9 @@ class HITLGatewayAgent(BaseAgent):
         """Dispatch approval request to Telegram or auto-approve per mode policy."""
         proposal: TradeProposal = context.get("proposal")
         decision: RiskDecision = context.get("risk_decision")
+        raw_price = context.get("current_price")
         current_market_price = float(
-            context.get("current_price", proposal.entry_target_price if proposal else 0.0)
+            raw_price if raw_price is not None else (proposal.entry_target_price if proposal else 0.0)
         )
         price_fetcher = context.get("price_fetcher")
         force_hitl = bool(context.get("force_hitl", False))

@@ -6,7 +6,7 @@ client exposing get_bars) with per-symbol TTL caching and validation.
 
 import logging
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -37,10 +37,10 @@ class MarketDataFetcher:
         """
         self.client = alpaca_client
         self.cache_ttl_seconds = cache_ttl_seconds
-        self._data_cache: Dict[str, pd.DataFrame] = {}
-        self._cache_timestamps: Dict[str, datetime] = {}
+        self._data_cache: Dict[Tuple[str, str], pd.DataFrame] = {}
+        self._cache_timestamps: Dict[Tuple[str, str], datetime] = {}
 
-    def _normalize_bars(self, bars: Any) -> pd.DataFrame:
+    def _normalize_bars(self, bars: Any, symbol: Optional[str] = None) -> pd.DataFrame:
         """Convert bars from DataFrame, list of dicts, or alpaca-py objects to OHLCV DataFrame."""
         if bars is None:
             return pd.DataFrame(columns=list(REQUIRED_COLUMNS))
@@ -49,7 +49,10 @@ class MarketDataFetcher:
             df = bars.copy()
             # Handle MultiIndex returned by alpaca-py BarSet.df (symbol, timestamp)
             if isinstance(df.index, pd.MultiIndex):
-                df = df.reset_index(level=0, drop=True)
+                if symbol and symbol in df.index.get_level_values(0):
+                    df = df.xs(symbol, level=0)
+                else:
+                    df = df.reset_index(level=0, drop=True)
             df = df.rename(columns={k: v for k, v in _SHORT_KEY_MAP.items() if k in df.columns})
             df.columns = [str(c).lower() for c in df.columns]
             if "timestamp" in df.columns:
@@ -89,11 +92,11 @@ class MarketDataFetcher:
         df = df[list(REQUIRED_COLUMNS)].sort_index()
         return df
 
-    def _is_cache_valid(self, symbol: str) -> bool:
-        """Return True if cached entry exists for symbol and is within TTL."""
-        if symbol not in self._data_cache:
+    def _is_cache_valid(self, cache_key: Tuple[str, str]) -> bool:
+        """Return True if cached entry exists for (symbol, timeframe) and is within TTL."""
+        if cache_key not in self._data_cache:
             return False
-        cached_at = self._cache_timestamps.get(symbol)
+        cached_at = self._cache_timestamps.get(cache_key)
         if cached_at is None:
             return False
         return (datetime.utcnow() - cached_at).total_seconds() < self.cache_ttl_seconds
@@ -117,14 +120,14 @@ class MarketDataFetcher:
             start=start_date,
             end=end_date,
         )
-        df = self._normalize_bars(bars)
+        df = self._normalize_bars(bars, symbol=symbol)
         logger.debug("Fetched %d historical bars for %s (%s)", len(df), symbol, timeframe)
         return df
 
     def fetch_latest(
         self,
         symbols: List[str],
-        limit: int = 100,
+        limit: Optional[int] = 100,
         timeframe: str = "1Day",
         use_cache: bool = True,
     ) -> Dict[str, pd.DataFrame]:
@@ -136,19 +139,22 @@ class MarketDataFetcher:
 
         results: Dict[str, pd.DataFrame] = {}
         for symbol in symbols:
-            if use_cache and self._is_cache_valid(symbol) and len(self._data_cache[symbol]) >= limit:
-                results[symbol] = self._data_cache[symbol].tail(limit).copy()
-                continue
+            cache_key = (symbol, timeframe)
+            if use_cache and self._is_cache_valid(cache_key):
+                cached = self._data_cache[cache_key]
+                if limit is None or len(cached) >= limit:
+                    results[symbol] = cached.tail(limit).copy() if limit is not None else cached.copy()
+                    continue
 
             bars = self.client.get_bars(
                 symbol=symbol,
                 timeframe=timeframe,
                 limit=limit,
             )
-            df = self._normalize_bars(bars)
-            self._data_cache[symbol] = df
-            self._cache_timestamps[symbol] = datetime.utcnow()
-            results[symbol] = df.tail(limit).copy() if limit else df.copy()
+            df = self._normalize_bars(bars, symbol=symbol)
+            self._data_cache[cache_key] = df
+            self._cache_timestamps[cache_key] = datetime.utcnow()
+            results[symbol] = df.tail(limit).copy() if limit is not None else df.copy()
 
         return results
 
@@ -186,26 +192,33 @@ class MarketDataFetcher:
             logger.warning("Validation failed for %s: missing columns %s", symbol, missing)
             return False
 
-        numeric_values = df[list(REQUIRED_COLUMNS)].to_numpy(dtype=float)
+        try:
+            numeric_values = df[list(REQUIRED_COLUMNS)].to_numpy(dtype=float)
+        except (TypeError, ValueError):
+            logger.warning("Validation failed for %s: non-numeric values in OHLCV columns", symbol)
+            return False
+
+        if np.isnan(numeric_values).any():
+            logger.warning("Validation failed for %s: NaN values detected", symbol)
+            return False
+
         if np.isinf(numeric_values).any():
             logger.warning("Validation failed for %s: infinite values detected", symbol)
             return False
 
-        if df[list(REQUIRED_COLUMNS)].isnull().all().any():
-            logger.warning("Validation failed for %s: column contains only NaN values", symbol)
-            return False
-
-        if (df["close"].dropna() <= 0).any():
+        if (df["close"] <= 0).any():
             logger.warning("Validation failed for %s: non-positive close prices detected", symbol)
             return False
 
         return True
 
     def clear_cache(self, symbol: Optional[str] = None) -> None:
-        """Clear cached bars for a specific symbol, or all symbols if None."""
+        """Clear cached bars for a specific symbol (all timeframes), or all symbols if None."""
         if symbol is None:
             self._data_cache.clear()
             self._cache_timestamps.clear()
         else:
-            self._data_cache.pop(symbol, None)
-            self._cache_timestamps.pop(symbol, None)
+            keys_to_drop = [k for k in self._data_cache if k[0] == symbol]
+            for key in keys_to_drop:
+                self._data_cache.pop(key, None)
+                self._cache_timestamps.pop(key, None)

@@ -1,11 +1,12 @@
 """Telegram Human-in-the-Loop (HITL) Interactive Gateway.
 
 Provides async mobile approval with inline keyboard buttons,
-sender authorization, 300-second auto-expiration timeout, and
-live post-approval 0.3% price-drift protection.
+sender authorization, 300-second auto-expiration timeout, HTML-escaped
+cards, and fail-closed live post-approval 0.3% price-drift protection.
 """
 
 import asyncio
+import html
 import inspect
 import logging
 from typing import Awaitable, Callable, Dict, Optional, Union
@@ -48,7 +49,7 @@ class TelegramHITLGateway:
         self._is_running = False
 
     async def initialize(self) -> None:
-        """Initialize the Telegram application and handlers."""
+        """Initialize the Telegram application and await polling startup."""
         if _is_placeholder(self.bot_token) or _is_placeholder(self.chat_id):
             if not self.allow_auto_mock:
                 raise RuntimeError(
@@ -62,37 +63,54 @@ class TelegramHITLGateway:
         self.app.add_handler(CallbackQueryHandler(self._handle_callback))
         await self.app.initialize()
         await self.app.start()
-        # Start long polling in background
-        asyncio.create_task(self.app.updater.start_polling(poll_interval=2.0))
+        # Await start_polling so invalid tokens / polling conflicts surface immediately
+        await self.app.updater.start_polling(poll_interval=2.0)
         self._is_running = True
         logger.info("Telegram HITL Gateway initialized and polling for callbacks.")
 
     def format_proposal_message(self, proposal: TradeProposal, decision: RiskDecision) -> str:
-        """Build Markdown-formatted proposal card."""
+        """Build HTML-escaped proposal card safe for arbitrary thesis/symbol strings."""
         action_emoji = "🟢" if proposal.side.value == "BUY" else "🔴"
         notional = decision.approved_shares * proposal.entry_target_price
 
+        safe_side = html.escape(str(proposal.side.value))
+        safe_symbol = html.escape(str(proposal.symbol))
+        safe_thesis = html.escape(str(proposal.thesis_summary))
+
         text = (
-            f"🚨 *TRADE PROPOSAL: {proposal.side.value} {proposal.symbol}* {action_emoji}\n"
+            f"🚨 <b>TRADE PROPOSAL: {safe_side} {safe_symbol}</b> {action_emoji}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• *Thesis*: {proposal.thesis_summary}\n"
-            f"• *Entry Target*: `${proposal.entry_target_price:,.2f}`\n"
-            f"• *Stop Loss*: `${decision.stop_loss_required:,.2f}`\n"
-            f"• *Take Profit*: `${proposal.take_profit_price:,.2f}`\n"
-            f"• *Approved Shares*: `{decision.approved_shares}` (`${notional:,.2f}`)\n"
-            f"• *Account Risk*: `${decision.risk_dollars:,.2f}` (`{decision.risk_pct_equity:.2%}` equity)\n"
-            f"• *Risk Clearance*: *PASSED*\n"
+            f"• <b>Thesis</b>: {safe_thesis}\n"
+            f"• <b>Entry Target</b>: <code>${proposal.entry_target_price:,.2f}</code>\n"
+            f"• <b>Stop Loss</b>: <code>${decision.stop_loss_required:,.2f}</code>\n"
+            f"• <b>Take Profit</b>: <code>${proposal.take_profit_price:,.2f}</code>\n"
+            f"• <b>Approved Shares</b>: <code>{decision.approved_shares}</code> (<code>${notional:,.2f}</code>)\n"
+            f"• <b>Account Risk</b>: <code>${decision.risk_dollars:,.2f}</code> (<code>{decision.risk_pct_equity:.2%}</code> equity)\n"
+            f"• <b>Risk Clearance</b>: <b>PASSED</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"⏱ _Auto-expires in {self.timeout_seconds} seconds_"
+            f"⏱ <i>Auto-expires in {self.timeout_seconds} seconds</i>"
         )
         return text
+
+    async def _safe_edit_message(self, sent_msg, text: str) -> None:
+        """Best-effort Telegram message update so UI errors never mask HITL decisions."""
+        if sent_msg is None:
+            return
+        try:
+            await sent_msg.edit_text(text, parse_mode="HTML")
+        except Exception as exc:
+            logger.warning("Failed to edit Telegram HITL message: %s", exc)
 
     async def _resolve_post_approval_price(
         self,
         fallback_price: float,
         price_fetcher: Optional[PriceFetcher],
-    ) -> float:
-        """Fetch live price after user confirmation for accurate slippage/drift check."""
+    ) -> Optional[float]:
+        """Fetch live price after user confirmation for accurate slippage/drift check.
+
+        When price_fetcher is provided, returns None on failure so callers fail closed
+        rather than comparing against a stale pre-approval price.
+        """
         if price_fetcher is None:
             return fallback_price
         try:
@@ -103,7 +121,7 @@ class TelegramHITLGateway:
                 return float(fetched)
         except Exception as exc:
             logger.warning("Live price fetch failed during HITL drift check: %s", exc)
-        return fallback_price
+        return None
 
     def _is_authorized_callback(self, update: Update) -> bool:
         """Verify callback originated from the configured chat/user ID."""
@@ -158,25 +176,42 @@ class TelegramHITLGateway:
             ]
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
-
         message_text = self.format_proposal_message(proposal, decision)
-        sent_msg = await self.app.bot.send_message(
-            chat_id=self.chat_id,
-            text=message_text,
-            parse_mode="Markdown",
-            reply_markup=reply_markup,
-        )
+        sent_msg = None
 
         try:
+            sent_msg = await self.app.bot.send_message(
+                chat_id=self.chat_id,
+                text=message_text,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+            )
+
             # Wait for authorized user button press with timeout
             result: HITLDecision = await asyncio.wait_for(future, timeout=self.timeout_seconds)
 
-            # Live post-approval price drift guard
+            # Live post-approval price drift guard (fails closed if fetcher fails)
             if result.status in (HITLStatus.APPROVED, HITLStatus.HALF_SIZE):
                 live_price = await self._resolve_post_approval_price(
                     fallback_price=current_market_price,
                     price_fetcher=price_fetcher,
                 )
+                if live_price is None:
+                    logger.warning(
+                        "Unable to fetch live post-approval price; failing closed for proposal %s",
+                        proposal.proposal_id,
+                    )
+                    await self._safe_edit_message(
+                        sent_msg,
+                        message_text + "\n\n⚠️ <b>ABORTED: Live price unavailable for drift check.</b>",
+                    )
+                    return HITLDecision(
+                        proposal_id=proposal.proposal_id,
+                        status=HITLStatus.PRICE_DRIFT_ABORT,
+                        scale_factor=0.0,
+                        decided_by="PRICE_DRIFT_GUARD_NO_PRICE",
+                    )
+
                 drift = (
                     abs(live_price - proposal.entry_target_price) / proposal.entry_target_price
                     if proposal.entry_target_price > 0
@@ -191,9 +226,9 @@ class TelegramHITLGateway:
                         self.max_slippage_pct * 100,
                         proposal.proposal_id,
                     )
-                    await sent_msg.edit_text(
-                        message_text + f"\n\n⚠️ *ABORTED: Price drifted {drift:.2%} during approval window.*",
-                        parse_mode="Markdown",
+                    await self._safe_edit_message(
+                        sent_msg,
+                        message_text + f"\n\n⚠️ <b>ABORTED: Price drifted {drift:.2%} during approval window.</b>",
                     )
                     return HITLDecision(
                         proposal_id=proposal.proposal_id,
@@ -203,18 +238,18 @@ class TelegramHITLGateway:
                     )
 
             status_text = (
-                "✅ *APPROVED*"
+                "✅ <b>APPROVED</b>"
                 if result.status == HITLStatus.APPROVED
-                else ("⚡ *HALF SIZE APPROVED*" if result.status == HITLStatus.HALF_SIZE else "❌ *REJECTED*")
+                else ("⚡ <b>HALF SIZE APPROVED</b>" if result.status == HITLStatus.HALF_SIZE else "❌ <b>REJECTED</b>")
             )
-            await sent_msg.edit_text(message_text + f"\n\nStatus: {status_text}", parse_mode="Markdown")
+            await self._safe_edit_message(sent_msg, message_text + f"\n\nStatus: {status_text}")
             return result
 
         except asyncio.TimeoutError:
             logger.warning("Proposal %s timed out after %ss", proposal.proposal_id, self.timeout_seconds)
-            await sent_msg.edit_text(
-                message_text + "\n\n⏱ *EXPIRED: Auto-rejected due to timeout.*",
-                parse_mode="Markdown",
+            await self._safe_edit_message(
+                sent_msg,
+                message_text + "\n\n⏱ <b>EXPIRED: Auto-rejected due to timeout.</b>",
             )
             return HITLDecision(
                 proposal_id=proposal.proposal_id,

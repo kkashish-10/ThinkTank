@@ -29,11 +29,11 @@ class TradingViewAlert(BaseModel):
         act = self.action.strip().upper()
         if act in ("BUY", "LONG"):
             return OrderSide.BUY
-        elif act in ("SELL", "EXIT_LONG"):
+        elif act in ("SELL", "EXIT", "EXIT_LONG", "CLOSE"):
             return OrderSide.SELL
         elif act in ("SHORT", "SELL_SHORT"):
             return OrderSide.SHORT
-        return OrderSide.BUY
+        raise ValueError(f"Unsupported TradingView alert action: {self.action}")
 
 
 def verify_passphrase(received_passphrase: str, expected_passphrase: str) -> bool:

@@ -30,6 +30,31 @@ def test_alert_side_mapping():
     )
     assert alert_short.to_order_side() == OrderSide.SHORT
 
+    alert_exit = TradingViewAlert(
+        passphrase="key",
+        ticker="SPY",
+        action="EXIT",
+        price=501.0
+    )
+    assert alert_exit.to_order_side() == OrderSide.SELL
+
+    alert_close = TradingViewAlert(
+        passphrase="key",
+        ticker="SPY",
+        action="close",
+        price=501.0
+    )
+    assert alert_close.to_order_side() == OrderSide.SELL
+
+    alert_invalid = TradingViewAlert(
+        passphrase="key",
+        ticker="SPY",
+        action="unknown_action",
+        price=501.0
+    )
+    with pytest.raises(ValueError):
+        alert_invalid.to_order_side()
+
 
 def test_rate_limiter_exceeded():
     limiter = WebhookRateLimiter(max_requests_per_minute=2)

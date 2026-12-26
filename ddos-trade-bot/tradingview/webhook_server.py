@@ -45,6 +45,14 @@ def create_tradingview_app(
     """Create FastAPI application for TradingView webhooks."""
     app = FastAPI(title="TradingView Webhook Gateway", docs_url=None, redoc_url=None)
     limiter = WebhookRateLimiter(max_requests_per_minute=30)
+    background_tasks: set[asyncio.Task] = set()
+
+    def _on_task_done(task: asyncio.Task) -> None:
+        background_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error("Unhandled exception in TradingView alert callback: %s", exc, exc_info=exc)
 
     @app.get("/health")
     def health_check():
@@ -68,7 +76,9 @@ def create_tradingview_app(
         if alert_callback:
             if asyncio.iscoroutinefunction(alert_callback):
                 loop = asyncio.get_running_loop()
-                loop.create_task(alert_callback(alert))
+                task = loop.create_task(alert_callback(alert))
+                background_tasks.add(task)
+                task.add_done_callback(_on_task_done)
             else:
                 alert_callback(alert)
 

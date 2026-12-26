@@ -1,13 +1,15 @@
 """Multi-Agent Trading Orchestrator.
 
 Coordinates agent execution, wires live Alpaca/data clients, manages
-idempotency + 60-second symbol deduplication debounce, and runs the full
+idempotency + 60-second symbol/side deduplication debounce, and runs the full
 cycle from sensing to Telegram HITL and Alpaca execution.
 """
 
+import asyncio
 import logging
+from collections import OrderedDict
 from datetime import datetime, timedelta
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional, Tuple
 
 import pandas as pd
 
@@ -28,6 +30,7 @@ from core.risk_manager import RiskManager
 from core.state_models import (
     MarketRegimeState,
     MacroSentimentState,
+    OrderSide,
     RegimeType,
     TechnicalSignal,
     TradeProposal,
@@ -56,13 +59,18 @@ class MultiAgentOrchestrator:
         self.config = config
         self.mode = mode.lower()
 
-        # Broker & Market Data clients (paper=False strictly in live mode)
+        # Broker & Market Data clients: prevent silent live routing in paper mode
         if alpaca_client is not None:
             self.alpaca_client = alpaca_client
         else:
             broker_cfg = self.config.get("broker", {})
-            cfg_paper = broker_cfg.get("paper_trading", True)
-            paper_trading = False if self.mode == "live" else bool(cfg_paper)
+            cfg_paper = bool(broker_cfg.get("paper_trading", True))
+            if self.mode == "paper" and not cfg_paper:
+                raise ValueError(
+                    "Refusing to start in --mode paper while broker.paper_trading is false "
+                    "in config/settings.yaml. Set paper_trading: true or run --mode live explicitly."
+                )
+            paper_trading = self.mode != "live"
             self.alpaca_client = AlpacaClient(paper_trading=paper_trading)
 
         trading_client = getattr(self.alpaca_client, "trading_client", None)
@@ -96,12 +104,14 @@ class MultiAgentOrchestrator:
             risk_manager=self.risk_manager,
         )
 
-        # Deduplication & idempotency caches
-        self.symbol_debounce_cache: Dict[str, datetime] = {}
-        self.seen_idempotency_keys: Set[str] = set()
+        # Bounded deduplication & idempotency caches
+        self.symbol_debounce_cache: Dict[Tuple[str, OrderSide], datetime] = {}
+        self.seen_idempotency_keys: "OrderedDict[str, datetime]" = OrderedDict()
         self.debounce_seconds: int = 60
+        self.idempotency_ttl_seconds: int = 86400
+        self.max_idempotency_keys: int = 10000
 
-        # Cached OHLCV / HMM feature frame per symbol
+        # Cached HMM feature frame per symbol
         self._hmm_feature_cache: Dict[str, pd.DataFrame] = {}
         self._hmm_trained: bool = False
 
@@ -111,14 +121,18 @@ class MultiAgentOrchestrator:
         await self.hitl_agent.initialize()
 
         if getattr(self.alpaca_client, "is_configured", False):
-            await self.position_tracker.reconcile_with_alpaca()
-            self.train_hmm()
+            await asyncio.to_thread(self._reconcile_sync)
+            await asyncio.to_thread(self.train_hmm)
         else:
             logger.warning(
                 "Alpaca client not configured; running with mock broker and untrained HMM fallback."
             )
 
         logger.info("MultiAgentOrchestrator online.")
+
+    def _reconcile_sync(self) -> None:
+        """Run synchronous broker reconciliation safely inside a worker thread."""
+        asyncio.run(self.position_tracker.reconcile_with_alpaca())
 
     def train_hmm(self, symbol: Optional[str] = None, lookback_days: int = 450) -> bool:
         """Fetch real historical bars from Alpaca and train the HMM regime detector."""
@@ -127,7 +141,7 @@ class MultiAgentOrchestrator:
             return False
 
         broker_cfg = self.config.get("broker", {})
-        target_symbol = symbol or (broker_cfg.get("symbols") or ["SPY"])[0]
+        target_symbol = (symbol or (broker_cfg.get("symbols") or ["SPY"])[0]).upper()
         timeframe = broker_cfg.get("timeframe", "1Day")
         end_date = datetime.utcnow()
         start_date = end_date - timedelta(days=lookback_days)
@@ -160,67 +174,101 @@ class MultiAgentOrchestrator:
 
     def _get_hmm_features(self, symbol: str) -> Optional[pd.DataFrame]:
         """Retrieve latest real HMM feature matrix for symbol, falling back to benchmark cache."""
+        normalized_symbol = symbol.upper()
         timeframe = self.config.get("broker", {}).get("timeframe", "1Day")
         min_bars = max(int(self.config.get("hmm", {}).get("volatility_window", 20)) * 2, 40)
 
         if getattr(self.alpaca_client, "is_configured", False):
             try:
                 latest = self.data_fetcher.fetch_latest(
-                    [symbol], limit=max(min_bars, 100), timeframe=timeframe
+                    [normalized_symbol], limit=max(min_bars, 100), timeframe=timeframe
                 )
-                bars = latest.get(symbol)
-                if bars is not None and self.data_fetcher.validate_data(bars, symbol):
+                bars = latest.get(normalized_symbol)
+                if bars is not None and self.data_fetcher.validate_data(bars, normalized_symbol):
                     feats = self.feature_engineer.compute_hmm_features(bars)
                     is_valid, _ = self.feature_engineer.validate_features(feats)
                     if is_valid:
-                        self._hmm_feature_cache[symbol] = feats
+                        self._hmm_feature_cache[normalized_symbol] = feats
                         return feats
             except Exception as exc:
-                logger.warning("Unable to fetch latest bars for HMM (%s): %s", symbol, exc)
+                logger.warning("Unable to fetch latest bars for HMM (%s): %s", normalized_symbol, exc)
 
-        if symbol in self._hmm_feature_cache:
-            return self._hmm_feature_cache[symbol]
+        if normalized_symbol in self._hmm_feature_cache:
+            return self._hmm_feature_cache[normalized_symbol]
 
-        benchmark = (self.config.get("broker", {}).get("symbols") or ["SPY"])[0]
-        return self._hmm_feature_cache.get(benchmark)
+        benchmark = (self.config.get("broker", {}).get("symbols") or ["SPY"])[0].upper()
+        if benchmark in self._hmm_feature_cache:
+            logger.warning(
+                "Using benchmark (%s) HMM features as fallback for %s.", benchmark, normalized_symbol
+            )
+            return self._hmm_feature_cache[benchmark]
+        return None
 
-    def _get_live_price(self, symbol: str, fallback: Optional[float] = None) -> Optional[float]:
-        """Fetch live executable price for post-approval HITL drift validation."""
+    def _get_live_price(self, symbol: str) -> Optional[float]:
+        """Fetch live executable price for post-approval HITL drift validation.
+
+        Returns None when unavailable so the HITL drift guard fails closed
+        instead of silently computing 0.0% drift against the stale alert price.
+        """
+        normalized_symbol = symbol.upper()
         timeframe = self.config.get("broker", {}).get("timeframe", "1Day")
-        if getattr(self.alpaca_client, "is_configured", False):
-            live_price = self.data_fetcher.get_latest_price(symbol, timeframe=timeframe)
+        if not getattr(self.alpaca_client, "is_configured", False):
+            return None
+        try:
+            live_price = self.data_fetcher.get_latest_price(normalized_symbol, timeframe=timeframe)
             if live_price is not None and live_price > 0:
-                return live_price
-        return fallback
+                return float(live_price)
+        except Exception as exc:
+            logger.warning("Live price fetch failed for %s: %s", normalized_symbol, exc)
+        return None
+
+    def _prune_dedup_caches(self, now: datetime) -> None:
+        """Evict expired idempotency keys and debounce entries to bound memory."""
+        idempotency_cutoff = now - timedelta(seconds=self.idempotency_ttl_seconds)
+        while self.seen_idempotency_keys:
+            oldest_key, oldest_ts = next(iter(self.seen_idempotency_keys.items()))
+            if oldest_ts < idempotency_cutoff or len(self.seen_idempotency_keys) > self.max_idempotency_keys:
+                self.seen_idempotency_keys.pop(oldest_key, None)
+            else:
+                break
+
+        debounce_cutoff = now - timedelta(seconds=self.debounce_seconds)
+        expired = [k for k, ts in self.symbol_debounce_cache.items() if ts < debounce_cutoff]
+        for key in expired:
+            del self.symbol_debounce_cache[key]
 
     def _compute_idempotency_key(self, alert: TradingViewAlert) -> str:
-        """Compute idempotency key from symbol, side, and bar timestamp."""
+        """Compute normalized idempotency key from symbol, side, and bar timestamp."""
         bar_ts = alert.bar_timestamp or datetime.utcnow().strftime("%Y-%m-%dT%H:%M")
         return f"{alert.ticker.upper()}_{alert.to_order_side().value}_{bar_ts}"
 
     def _is_duplicate_or_debounced(self, alert: TradingViewAlert) -> Optional[str]:
-        """Check idempotency key and 60-second symbol debounce window."""
+        """Check idempotency key and 60-second (symbol, side) debounce window."""
+        now = datetime.utcnow()
+        self._prune_dedup_caches(now)
+
         idempotency_key = self._compute_idempotency_key(alert)
         if idempotency_key in self.seen_idempotency_keys:
             return f"idempotency_key:{idempotency_key}"
 
-        now = datetime.utcnow()
-        last_time = self.symbol_debounce_cache.get(alert.ticker)
+        debounce_key = (alert.ticker.upper(), alert.to_order_side())
+        last_time = self.symbol_debounce_cache.get(debounce_key)
         if last_time and (now - last_time).total_seconds() < self.debounce_seconds:
             return "debounce_filter"
 
-        self.seen_idempotency_keys.add(idempotency_key)
-        self.symbol_debounce_cache[alert.ticker] = now
+        self.seen_idempotency_keys[idempotency_key] = now
+        self.symbol_debounce_cache[debounce_key] = now
         return None
 
     async def process_external_tv_alert(self, alert: TradingViewAlert) -> Optional[Dict[str, Any]]:
         """Process an inbound TradingView alert webhook through the agent pipeline."""
-        logger.info("Orchestrator received TradingView alert for %s (%s)", alert.ticker, alert.action.upper())
+        symbol = alert.ticker.upper()
+        logger.info("Orchestrator received TradingView alert for %s (%s)", symbol, alert.action.upper())
 
-        # 1. Idempotency & 60-second deduplication check
+        # 1. Idempotency & 60-second (symbol, side) deduplication check
         dup_reason = self._is_duplicate_or_debounced(alert)
         if dup_reason:
-            logger.info("Duplicate signal suppressed for %s (%s)", alert.ticker, dup_reason)
+            logger.info("Duplicate signal suppressed for %s (%s)", symbol, dup_reason)
             return {"status": "suppressed", "reason": dup_reason}
 
         # 2. Get current system state
@@ -228,7 +276,7 @@ class MultiAgentOrchestrator:
             pending_hitl_capital=self.risk_manager.pending_hitl_capital
         )
         if snapshot.trading_halted:
-            logger.warning("Trading halted; rejecting TradingView alert for %s", alert.ticker)
+            logger.warning("Trading halted; rejecting TradingView alert for %s", symbol)
             return {"status": "rejected", "reason": "trading_halted"}
 
         # 3. Technical agent evaluates alert
@@ -237,28 +285,28 @@ class MultiAgentOrchestrator:
         # 4. Sensing: Evaluate Macro
         macro_state: MacroSentimentState = await self.macro_agent.process({})
 
-        # 5. HMM Regime state using real market features (no hardcoded placeholder matrix)
+        # 5. HMM Regime state using real market features (offloaded from event loop)
         regime_state: MarketRegimeState
-        hmm_features = self._get_hmm_features(alert.ticker)
+        hmm_features = await asyncio.to_thread(self._get_hmm_features, symbol)
         if self._hmm_trained and hmm_features is not None and len(hmm_features) > 0:
             try:
                 regime_state = await self.quant_agent.process({"features": hmm_features})
             except Exception as exc:
-                logger.warning("HMM inference failed (%s); falling back to CHOPPY_NEUTRAL regime.", exc)
+                logger.warning("HMM inference failed (%s); falling back to NEUTRAL_CHOPPY regime.", exc)
                 regime_state = MarketRegimeState(
                     regime_id=1,
-                    regime_label=RegimeType.CHOPPY_NEUTRAL,
+                    regime_label=RegimeType.NEUTRAL_CHOPPY,
                     confidence=0.50,
                     is_stable=False,
                 )
         else:
             logger.warning(
-                "HMM not trained or real features unavailable for %s; using conservative CHOPPY_NEUTRAL fallback.",
-                alert.ticker,
+                "HMM not trained or real features unavailable for %s; using conservative NEUTRAL_CHOPPY fallback.",
+                symbol,
             )
             regime_state = MarketRegimeState(
                 regime_id=1,
-                regime_label=RegimeType.CHOPPY_NEUTRAL,
+                regime_label=RegimeType.NEUTRAL_CHOPPY,
                 confidence=0.50,
                 is_stable=False,
             )
@@ -285,12 +333,17 @@ class MultiAgentOrchestrator:
             }
 
         # 8. Telegram HITL Gateway with live post-approval price-drift fetcher
-        hitl_decision: Optional[HITLDecision] = await self.hitl_agent.process({
-            "proposal": proposal,
-            "risk_decision": risk_decision,
-            "current_price": alert.price,
-            "price_fetcher": lambda: self._get_live_price(alert.ticker, fallback=alert.price),
-        })
+        # Always release reserved capital if HITL raises before execution begins.
+        try:
+            hitl_decision: Optional[HITLDecision] = await self.hitl_agent.process({
+                "proposal": proposal,
+                "risk_decision": risk_decision,
+                "current_price": alert.price,
+                "price_fetcher": lambda: asyncio.to_thread(self._get_live_price, symbol),
+            })
+        except BaseException:
+            self.risk_manager.release_capital(proposal.proposal_id)
+            raise
 
         if not hitl_decision or hitl_decision.status not in (HITLStatus.APPROVED, HITLStatus.HALF_SIZE):
             # User rejected, timed out, or aborted on drift -> Release capital lock
@@ -300,7 +353,7 @@ class MultiAgentOrchestrator:
                 "details": hitl_decision.status.value if hitl_decision else "unknown",
             }
 
-        # 9. Broker Execution
+        # 9. Broker Execution (ExecutionAgent releases capital lock in its finally block)
         exec_result = await self.execution_agent.process({
             "proposal": proposal,
             "risk_decision": risk_decision,

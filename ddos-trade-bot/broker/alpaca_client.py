@@ -11,12 +11,26 @@ from datetime import datetime, timedelta
 from typing import Any, List, Optional, Union
 
 import pandas as pd
+from alpaca.common.enums import Sort
+from alpaca.data.enums import DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest, StockLatestTradeRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_data_feed(feed: Optional[str]) -> Optional[DataFeed]:
+    """Parse optional Alpaca data feed string ('iex' or 'sip')."""
+    if not feed:
+        return None
+    normalized = feed.strip().lower()
+    if normalized == "iex":
+        return DataFeed.IEX
+    if normalized == "sip":
+        return DataFeed.SIP
+    raise ValueError(f"Unsupported Alpaca data feed: {feed}")
 
 
 def _parse_timeframe(timeframe: Union[str, TimeFrame]) -> TimeFrame:
@@ -66,14 +80,18 @@ class AlpacaClient:
         api_key: Optional[str] = None,
         secret_key: Optional[str] = None,
         paper_trading: Optional[bool] = None,
+        data_feed: Optional[str] = None,
     ):
         """Initialize Alpaca trading and historical data clients.
 
-        Falls back to ALPACA_API_KEY, ALPACA_SECRET_KEY, and ALPACA_PAPER
-        environment variables when explicit values are omitted.
+        Falls back to ALPACA_API_KEY, ALPACA_SECRET_KEY, ALPACA_PAPER, and
+        ALPACA_DATA_FEED environment variables when explicit values are omitted.
         """
         self.api_key = api_key if api_key is not None else os.getenv("ALPACA_API_KEY", "")
         self.secret_key = secret_key if secret_key is not None else os.getenv("ALPACA_SECRET_KEY", "")
+        self.data_feed = _parse_data_feed(
+            data_feed if data_feed is not None else os.getenv("ALPACA_DATA_FEED")
+        )
 
         if paper_trading is None:
             self.paper_trading = os.getenv("ALPACA_PAPER", "true").strip().lower() not in (
@@ -141,28 +159,37 @@ class AlpacaClient:
         tf = _parse_timeframe(timeframe)
         start_dt = _to_datetime(start)
         end_dt = _to_datetime(end)
+        sort_order = Sort.ASC
 
-        # Ensure a reasonable lookback window when only limit is requested
+        # When fetching latest bars (limit without start), request DESC so Alpaca
+        # returns the newest bars instead of the oldest bars in the lookback window.
         if start_dt is None and limit is not None:
             lookback_days = max(int(limit) * 2, 10)
             start_dt = datetime.utcnow() - timedelta(days=lookback_days)
+            sort_order = Sort.DESC
 
-        request = StockBarsRequest(
-            symbol_or_symbols=symbol,
-            timeframe=tf,
-            start=start_dt,
-            end=end_dt,
-            limit=limit,
-        )
+        req_kwargs = {
+            "symbol_or_symbols": symbol,
+            "timeframe": tf,
+            "start": start_dt,
+            "end": end_dt,
+            "limit": limit,
+            "sort": sort_order,
+        }
+        if self.data_feed is not None:
+            req_kwargs["feed"] = self.data_feed
+
+        request = StockBarsRequest(**req_kwargs)
         bar_set = self.data_client.get_stock_bars(request)
         df = bar_set.df
         if df is None or df.empty:
             return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
 
         if isinstance(df.index, pd.MultiIndex):
-            df = df.reset_index(level=0, drop=True)
+            df = df.xs(symbol, level=0) if symbol in df.index.get_level_values(0) else df.reset_index(level=0, drop=True)
 
         cols = [c for c in ("open", "high", "low", "close", "volume") if c in df.columns]
+        # Always restore ascending chronological order for causal feature computation
         return df[cols].sort_index()
 
     def get_market_data(
