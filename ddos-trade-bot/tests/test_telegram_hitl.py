@@ -119,6 +119,9 @@ def test_callback_authorization_dm_and_group():
     bad_user, _ = _make_callback_update("app_p1", user_id=99999, chat_id=12345)
     assert dm_gw._is_authorized_callback(bad_user) is False
 
+    dm_user_in_group, _ = _make_callback_update("app_p1", user_id=12345, chat_id=-100555666)
+    assert dm_gw._is_authorized_callback(dm_user_in_group) is False
+
     no_user, _ = _make_callback_update("app_p1", has_user=False)
     assert dm_gw._is_authorized_callback(no_user) is False
 
@@ -271,7 +274,7 @@ def test_command_outputs_escape_html():
     status_text = reply_status.call_args.args[0]
     assert reply_status.call_args.kwargs["parse_mode"] == "HTML"
     assert "paper&lt;script&gt;&amp;" in status_text
-    assert "Alerts Paused" in status_text and "YES" in status_text
+    assert "<b>Alerts Paused</b>: <code>YES</code>" in status_text
 
     pos_text = reply_pos.call_args.args[0]
     assert reply_pos.call_args.kwargs["parse_mode"] == "HTML"
@@ -471,3 +474,60 @@ def test_post_approval_drift_guard_aborts_and_fails_closed():
     assert unavailable.status == HITLStatus.PRICE_DRIFT_ABORT
     assert unavailable.decided_by == "PRICE_DRIFT_GUARD_NO_PRICE"
     assert unavailable.scale_factor == 0.0
+
+
+def test_dm_mode_rejects_commands_from_group_chat():
+    status_cb = MagicMock(return_value={"mode": "paper"})
+    gw = _make_running_gateway(chat_id="12345", status_provider=status_cb)
+
+    group_update, group_reply = _make_message_update(user_id=12345, chat_id=-100555666)
+    asyncio.run(gw._handle_status(group_update, None))
+
+    group_reply.assert_not_awaited()
+    status_cb.assert_not_called()
+
+
+def test_kill_cancels_pending_hitl_proposals():
+    killed = {"called": False}
+
+    def on_kill():
+        killed["called"] = True
+        return {"ok": True, "lockfile_path": "trading_halted.lock"}
+
+    gw = _make_running_gateway(chat_id="12345", on_kill=on_kill)
+    proposal = _make_proposal()
+    decision = _make_risk_decision(proposal)
+
+    async def _run():
+        task = asyncio.create_task(
+            gw.request_approval(proposal=proposal, decision=decision, current_market_price=500.0)
+        )
+        await asyncio.sleep(0)
+        assert proposal.proposal_id in gw.pending_futures
+
+        kill_update, kill_reply = _make_message_update(user_id=12345, chat_id=12345)
+        await gw._handle_kill(kill_update, None)
+        result = await task
+        return result, kill_reply
+
+    result, kill_reply = asyncio.run(_run())
+    assert killed["called"] is True
+    assert result.status == HITLStatus.REJECTED
+    assert result.decided_by == "KILL_SWITCH"
+    assert result.scale_factor == 0.0
+    assert "Cancelled <code>1</code> pending HITL proposal(s)" in kill_reply.call_args.args[0]
+
+
+def test_command_error_hides_raw_exception_details():
+    def _boom():
+        raise RuntimeError("/secret/path?token=123456:LEAKED")
+
+    gw = _make_running_gateway(chat_id="12345", risk_provider=_boom)
+    update, reply = _make_message_update(user_id=12345, chat_id=12345)
+    asyncio.run(gw._handle_risk(update, None))
+
+    text = reply.call_args.args[0]
+    assert "Check bot logs for details" in text
+    assert "LEAKED" not in text
+    assert "/secret/path" not in text
+

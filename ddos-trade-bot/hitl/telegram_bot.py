@@ -185,15 +185,18 @@ class TelegramHITLGateway:
         if query is None:
             return False
 
+        msg = getattr(query, "message", None)
+        msg_chat_id = str(getattr(msg, "chat_id", "")) if msg is not None else ""
+
         # Group chats use negative numeric IDs; match message chat_id in that case.
         if self.chat_id.startswith("-"):
-            msg = getattr(query, "message", None)
-            msg_chat_id = str(getattr(msg, "chat_id", "")) if msg is not None else ""
             return msg_chat_id == self.chat_id
 
+        # DM mode: require BOTH sender user_id and chat_id to match so bot never
+        # leaks portfolio actions/responses if added to a group containing the operator.
         user = getattr(query, "from_user", None)
         user_id = str(getattr(user, "id", "")) if user is not None else ""
-        return user_id == self.chat_id
+        return user_id == self.chat_id and msg_chat_id == self.chat_id
 
     def _is_authorized_message(self, update: Update) -> bool:
         """Verify command message originated from the configured chat/user ID."""
@@ -203,14 +206,17 @@ class TelegramHITLGateway:
         if message is None:
             return False
 
+        msg_chat_id = str(getattr(message, "chat_id", ""))
+
         # Group chats use negative numeric IDs; match message chat_id in that case.
         if self.chat_id.startswith("-"):
-            msg_chat_id = str(getattr(message, "chat_id", ""))
             return msg_chat_id == self.chat_id
 
+        # DM mode: require BOTH sender user_id and chat_id to match so private
+        # portfolio commands never reply into a shared/public group chat.
         user = getattr(message, "from_user", None)
         user_id = str(getattr(user, "id", "")) if user is not None else ""
-        return user_id == self.chat_id
+        return user_id == self.chat_id and msg_chat_id == self.chat_id
 
     def _authorize_command(self, update: Update, command_name: str) -> bool:
         """Validate command sender and log unauthorized attempts without leaking data."""
@@ -458,7 +464,7 @@ class TelegramHITLGateway:
             await self._safe_reply(update, text)
         except Exception as exc:
             logger.exception("Error handling /help command: %s", exc)
-            await self._safe_reply(update, f"⚠️ Error generating help: <code>{html.escape(str(exc))}</code>")
+            await self._safe_reply(update, "⚠️ Error generating help. Check bot logs for details.")
 
     async def _handle_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Report current system status from the injected status_provider."""
@@ -493,7 +499,7 @@ class TelegramHITLGateway:
             await self._safe_reply(update, text)
         except Exception as exc:
             logger.exception("Error handling /status command: %s", exc)
-            await self._safe_reply(update, f"⚠️ Error reading status: <code>{html.escape(str(exc))}</code>")
+            await self._safe_reply(update, "⚠️ Error reading status. Check bot logs for details.")
 
     async def _handle_positions(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """List open positions from the injected positions_provider."""
@@ -528,7 +534,7 @@ class TelegramHITLGateway:
             await self._safe_reply(update, "\n".join(lines))
         except Exception as exc:
             logger.exception("Error handling /positions command: %s", exc)
-            await self._safe_reply(update, f"⚠️ Error reading positions: <code>{html.escape(str(exc))}</code>")
+            await self._safe_reply(update, "⚠️ Error reading positions. Check bot logs for details.")
 
     async def _handle_risk(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Report equity, drawdowns, locked HITL capital, and circuit breaker state."""
@@ -568,7 +574,7 @@ class TelegramHITLGateway:
             await self._safe_reply(update, text)
         except Exception as exc:
             logger.exception("Error handling /risk command: %s", exc)
-            await self._safe_reply(update, f"⚠️ Error reading risk metrics: <code>{html.escape(str(exc))}</code>")
+            await self._safe_reply(update, "⚠️ Error reading risk metrics. Check bot logs for details.")
 
     async def _handle_pause(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Pause acceptance of new trade alerts without stopping exits or monitoring."""
@@ -587,7 +593,7 @@ class TelegramHITLGateway:
             )
         except Exception as exc:
             logger.exception("Error handling /pause command: %s", exc)
-            await self._safe_reply(update, f"⚠️ Error pausing trading: <code>{html.escape(str(exc))}</code>")
+            await self._safe_reply(update, "⚠️ Error pausing trading. Check bot logs for details.")
 
     async def _handle_resume(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Resume accepting new trade alerts without silently deleting the emergency lockfile."""
@@ -615,22 +621,43 @@ class TelegramHITLGateway:
                 )
         except Exception as exc:
             logger.exception("Error handling /resume command: %s", exc)
-            await self._safe_reply(update, f"⚠️ Error resuming trading: <code>{html.escape(str(exc))}</code>")
+            await self._safe_reply(update, "⚠️ Error resuming trading. Check bot logs for details.")
+
+    def cancel_pending_proposals(self, decided_by: str = "KILL_SWITCH") -> int:
+        """Reject all in-flight HITL approval futures immediately (e.g. on /kill)."""
+        cancelled = 0
+        for proposal_id, future in list(self.pending_futures.items()):
+            if not future.done():
+                future.set_result(
+                    HITLDecision(
+                        proposal_id=proposal_id,
+                        status=HITLStatus.REJECTED,
+                        scale_factor=0.0,
+                        decided_by=decided_by,
+                    )
+                )
+                cancelled += 1
+        if cancelled:
+            logger.warning("Cancelled %d pending HITL proposal(s) due to %s", cancelled, decided_by)
+        return cancelled
 
     async def _handle_kill(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Activate emergency kill switch by creating the physical lockfile."""
+        """Activate emergency kill switch, pause alerts, and cancel pending proposals."""
         if not self._authorize_command(update, "kill"):
             return
         if self.on_kill is None:
             await self._safe_reply(update, "ℹ️ Kill switch handler not configured.")
             return
         try:
+            # Immediately reject any pending HITL approval requests before disk I/O
+            cancelled_count = self.cancel_pending_proposals(decided_by="KILL_SWITCH")
             result = await self._invoke_callback(self.on_kill)
             if isinstance(result, dict) and result.get("ok") is False:
-                error_msg = html.escape(str(result.get("error", "Unknown error")))
                 await self._safe_reply(
                     update,
-                    f"❌ <b>Kill Switch Failed</b>\nError: <code>{error_msg}</code>",
+                    f"⚠️ <b>Kill Switch Partial Failure</b>\n"
+                    f"• Alerts paused in memory &amp; <code>{cancelled_count}</code> pending proposal(s) cancelled.\n"
+                    f"• Failed to persist physical lockfile — check host logs immediately.",
                 )
                 return
 
@@ -643,12 +670,13 @@ class TelegramHITLGateway:
                 update,
                 f"🛑 <b>EMERGENCY KILL SWITCH ACTIVATED</b>\n"
                 f"• Lockfile created: <code>{lockfile_path}</code>\n"
+                f"• Cancelled <code>{cancelled_count}</code> pending HITL proposal(s).\n"
                 f"• New trade alerts are halted and paused.\n"
                 f"• Manual deletion of the lockfile is required to resume trading.",
             )
         except Exception as exc:
             logger.exception("Error handling /kill command: %s", exc)
-            await self._safe_reply(update, f"⚠️ Error activating kill switch: <code>{html.escape(str(exc))}</code>")
+            await self._safe_reply(update, "⚠️ Error activating kill switch. Check bot logs for details.")
 
     async def shutdown(self) -> None:
         """Gracefully stop updater and bot even if startup partially failed."""

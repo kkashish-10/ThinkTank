@@ -12,8 +12,8 @@ flowchart LR
         WH["FastAPI /webhook/tradingview"]
         TG["Telegram Polling & Commands"]
         AG["Technical / Macro / CIO Agents"]
-        RG["RiskGuardianAgent\n(validate + reserve/release)"]
-        HITL["HITLGatewayAgent\n(asyncio.wait_for + notify)"]
+        RG["RiskGuardianAgent<br/>(validate + reserve/release)"]
+        HITL["HITLGatewayAgent<br/>(asyncio.wait_for + notify)"]
     end
 
     subgraph WORKERS["Worker Threads (asyncio.to_thread)"]

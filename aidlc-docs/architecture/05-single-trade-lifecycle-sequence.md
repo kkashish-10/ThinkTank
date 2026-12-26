@@ -27,21 +27,21 @@ sequenceDiagram
 
     rect rgba(120, 120, 120, 0.08)
         Note over OR: Gates 1 & 2 (Event Loop)
-        OR->>OR: _is_duplicate_or_debounced (key + 60s symbol+side)
         OR->>SV: get_snapshot(pending_hitl_capital) (copies dict under _state_lock)
         OR->>OR: Check trading_halted OR trading_halted.lock OR is_paused()
+        OR->>OR: If open: _is_duplicate_or_debounced (key + 60s symbol+side)
     end
 
-    alt Duplicate, halted, or paused
+    alt Halted, paused, or duplicate
         opt Bot is paused via /pause
             OR->>TG: notify("Alert Suppressed (Paused)")
         end
-        OR-->>WH: return suppressed / rejected / paused
+        OR-->>WH: return rejected / paused / suppressed
     else Gates passed
         OR->>AG: TechnicalAgent.process(tv_alert) -> TechnicalSignal
         OR->>AG: MacroSentimentAgent.process() -> Neutral (or blackout)
-        OR->>MD: await to_thread(_get_hmm_features, symbol)
-        MD->>AL: get_stock_bars (Sort.DESC, _data_lock, TTL cache)
+        OR->>MD: await to_thread(_get_hmm_features, symbol) (TTL cache in MD)
+        MD->>AL: get_stock_bars (Sort.DESC, _data_lock)
         AL-->>MD: OHLCV bars (restored ascending)
         MD-->>OR: Causal features (returns, volatility)
         alt HMM trained & features valid
@@ -72,10 +72,11 @@ sequenceDiagram
                 else Confirmation required (live or paper tap)
                     TG->>OP: Send HTML proposal card (APPROVE / HALF / REJECT)
                     Note over TG: await asyncio.wait_for(future, 300s)
-                    alt Operator taps APPROVE or HALF (authorized chat_id)
+                    alt Operator taps APPROVE or HALF (authorized DM/group)
                         OP-->>TG: Callback app_id / hlf_id
                         TG->>MD: await to_thread(_get_live_price, symbol)
                         MD->>AL: get_stock_latest_trade (feed, _data_lock)
+                        Note over MD,AL: Falls back to 1-bar close (use_cache=False) if trade unavailable
                         alt Live price None / error OR drift > 0.3%
                             TG-->>OR: HITLDecision(PRICE_DRIFT_ABORT, 0.0x)
                             OR->>RG: release_capital(proposal_id)
@@ -84,8 +85,8 @@ sequenceDiagram
                         else Live drift <= 0.3%
                             TG-->>OR: HITLDecision(APPROVED 1.0x or HALF_SIZE 0.5x)
                         end
-                    else Operator taps REJECT
-                        OP-->>TG: Callback rej_id
+                    else Operator taps REJECT or /kill cancels future
+                        OP-->>TG: Callback rej_id (or KILL_SWITCH)
                         TG-->>OR: HITLDecision(REJECTED, 0.0x)
                         OR->>RG: release_capital(proposal_id)
                         OR-->>WH: return rejected_by_hitl
@@ -99,6 +100,8 @@ sequenceDiagram
                     end
                 end
 
+                Note over OR: Pre-execution check: trading_halted.lock exists? -> release + notify + reject
+
                 Note over OR,EX: Step 9 — Offloaded Worker Thread (_trading_lock)
                 OR->>EX: await to_thread(_execute_sync, proposal, risk, hitl)
                 alt BUY (long or inverse ETF SH/PSQ)
@@ -110,13 +113,14 @@ sequenceDiagram
                     EX-->>OR: rejected (mock & live)
                 end
                 EX->>RG: finally: release_capital(proposal_id)
-                EX-->>OR: exec_result (submitted / mock_submitted / rejected / error)
+                EX-->>OR: exec_result (submitted / submitted_short / mock_submitted / skipped / aborted / rejected / error)
 
                 Note over OR,SV: Step 10 — Offloaded Worker Thread (_trading_lock)
                 OR->>SV: await to_thread(_supervise_sync)
                 SV->>AL: get_account() + get_all_positions()
-                SV->>SV: Update active_positions under _state_lock
-                SV->>SV: Atomic write data/state_snapshot.json (temp + fsync + os.replace)
+                SV->>SV: Update active_positions under _state_lock + atomic save (0.0 locked)
+                SV->>RG: check_circuit_breakers(equity, opening, peak)
+                SV->>SV: Atomic write data/state_snapshot.json (with pending_hitl_capital)
                 SV-->>OR: updated SystemStateSnapshot
 
                 OR->>TG: notify("Execution Outcome" + status, shares, order_id)

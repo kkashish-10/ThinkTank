@@ -10,31 +10,27 @@ flowchart TD
     subgraph INGRESS["Ingress & Security Layer"]
         TV["TradingView Pine Script Alert (JSON + passphrase)"]
         CF["Cloudflare Quick Tunnel (--tunnel, optional)"]
-        WH["FastAPI async POST /webhook/tradingview\n(30 req/min limiter, Pydantic 422, compare_digest, task set)"]
-        SG["Startup Gate (main.py)\n(env passphrase, live confirm, paper_trading guard)"]
+        WH["FastAPI async POST /webhook/tradingview<br/>(30 req/min limiter, Pydantic 422, compare_digest, task set)"]
+        SG["Startup Gate (main.py)<br/>(env passphrase, live confirm, paper_trading guard)"]
         TV --> CF --> WH
         TV -.->|"direct local POST"| WH
     end
 
     subgraph ORCH["MultiAgentOrchestrator (core/orchestrator.py)"]
-        S1["1. Idempotency & Debounce\n({SYMBOL}_{SIDE}_{BAR_TS}, 10k/24h, 60s symbol+side)"]
-        S2["2. Halt, Lockfile & Pause Gates\n(trading_halted OR trading_halted.lock OR is_paused)"]
-        S3["3. TechnicalAgent\n(Alert -> TechnicalSignal, default +-2% SL / +-4% TP)"]
-        S4["4. MacroSentimentAgent\n(Neutral fallback; supports blackout override)"]
-        S5["5. QuantRegimeAgent (HMM)\n(Forward-only, variance sorted; fallback NEUTRAL_CHOPPY)"]
-        S6["6. CIOPortfolioAgent\n(Consensus >= 0.65; declines SELL/EXIT/CLOSE)"]
-        S7["7. RiskGuardianAgent + RiskManager\n(1% sizing, caps, CBs, reserve pending_hitl_capital)"]
-        S8["8. HITLGatewayAgent -> TelegramHITLGateway\n(HTML card, APPROVE/HALF/REJECT, 300s timeout, 0.3% live drift)"]
-        S9["9. ExecutionAgent -> OrderExecutor\n(to_thread + _trading_lock; SELL rejected all modes)"]
-        S10["10. SupervisorAgent -> PositionTracker\n(to_thread + _trading_lock; REST reconcile + atomic save)"]
+        S1["1. Halt, Lockfile & Pause Gates<br/>(trading_halted OR trading_halted.lock OR is_paused)"]
+        S2["2. Idempotency & Debounce<br/>({SYMBOL}_{SIDE}_{BAR_TS}, 10k/24h, 60s symbol+side)"]
+        S3["3. TechnicalAgent<br/>(Alert -> TechnicalSignal, default +-2% SL / +-4% TP)"]
+        S4["4. MacroSentimentAgent<br/>(Neutral fallback; supports blackout override)"]
+        S5["5. QuantRegimeAgent (HMM)<br/>(Forward-only, variance sorted; fallback NEUTRAL_CHOPPY)"]
+        S6["6. CIOPortfolioAgent<br/>(Consensus >= 0.65; declines SELL/EXIT/CLOSE)"]
+        S7["7. RiskGuardianAgent + RiskManager<br/>(1% sizing, caps, CBs, reserve pending_hitl_capital)"]
+        S8["8. HITLGatewayAgent -> TelegramHITLGateway<br/>(HTML card, APPROVE/HALF/REJECT, 300s timeout, 0.3% live drift)"]
+        S9["9. ExecutionAgent -> OrderExecutor<br/>(to_thread + _trading_lock; SELL rejected all modes)"]
+        S10["10. SupervisorAgent -> PositionTracker<br/>(to_thread + _trading_lock; REST reconcile + atomic save)"]
 
-        S1 --> S2
+        S1 -->|"pass"| S2
         S2 -->|"pass"| S3
-        S2 -->|"pass"| S4
-        S2 -->|"pass"| S5
-        S3 --> S6
-        S4 --> S6
-        S5 --> S6
+        S3 --> S4 --> S5 --> S6
         S6 -->|"TradeProposal"| S7
         S7 -->|"approved + locked"| S8
         S8 -->|"APPROVED / HALF_SIZE"| S9
@@ -43,9 +39,9 @@ flowchart TD
     end
 
     subgraph INFRA["Broker, Market Data & Persistence Layer"]
-        AC["AlpacaClient (alpaca-py)\n(TradingClient + DataClient, Sort.DESC, tf.amount, ALPACA_DATA_FEED)"]
-        MD["MarketDataFetcher + FeatureEngineer\n((symbol, timeframe) TTL cache, strict MultiIndex, causal features)"]
-        PS["Persistence & Lockfile\n(data/state_snapshot.json atomic replace + trading_halted.lock)"]
+        AC["AlpacaClient (alpaca-py)<br/>(TradingClient + DataClient, Sort.DESC, tf.amount, ALPACA_DATA_FEED)"]
+        MD["MarketDataFetcher + FeatureEngineer<br/>((symbol, timeframe) TTL cache, strict MultiIndex, causal features)"]
+        PS["Persistence & Lockfile<br/>(data/state_snapshot.json atomic replace + trading_halted.lock)"]
         MD --> AC
     end
 

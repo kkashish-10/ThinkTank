@@ -104,7 +104,7 @@ When connected, the bot sends HTML-formatted notifications for:
 - Suppressed TradingView alerts while paused via `/pause`
 - Proposals vetoed by the Risk Guardian
 - Proposals aborted by the HITL price-drift guard or timeout
-- Trade execution outcomes (`submitted`, `mock_submitted`, `rejected`, or `error`)
+- Trade execution outcomes (`submitted`, `submitted_short`, `mock_submitted`, `skipped`, `aborted`, `rejected`, or `error`)
 
 ---
 

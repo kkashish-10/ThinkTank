@@ -176,15 +176,35 @@ class MultiAgentOrchestrator:
         }
 
     def activate_kill_switch(self) -> Dict[str, Any]:
-        """Activate emergency kill switch by creating risk_manager.lockfile_path and pausing alerts."""
+        """Activate emergency kill switch: pause in memory first, then write lockfile atomically."""
+        import os
+        import tempfile
+
+        # Fail closed in memory immediately even if disk I/O fails
+        with self._pause_lock:
+            self._paused = True
+
         lockfile = self.risk_manager.lockfile_path
+        tmp_path: Optional[str] = None
         try:
             lockfile.parent.mkdir(parents=True, exist_ok=True)
-            lockfile.write_text(
-                f"HALTED: Emergency kill switch activated via Telegram /kill at {datetime.utcnow().isoformat()}Z\n"
+            payload = (
+                f"HALTED: Emergency kill switch activated via Telegram /kill at "
+                f"{datetime.utcnow().isoformat()}Z\n"
             )
-            with self._pause_lock:
-                self._paused = True
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=lockfile.parent,
+                prefix=f".{lockfile.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                tmp_file.write(payload)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, lockfile)
+            tmp_path = None
             logger.critical("EMERGENCY KILL SWITCH ACTIVATED: created lockfile %s", lockfile)
             return {
                 "ok": True,
@@ -196,18 +216,54 @@ class MultiAgentOrchestrator:
             logger.error("Failed to create emergency lockfile %s: %s", lockfile, exc)
             return {
                 "ok": False,
+                "halted": False,
+                "paused": True,
                 "error": str(exc),
                 "lockfile_path": str(lockfile),
             }
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _evaluate_risk_state(self, snapshot: Any, lockfile_exists: bool) -> Dict[str, Any]:
+        """Read-only circuit-breaker evaluation shared by /status and /risk."""
+        daily_dd = snapshot.current_drawdown
+        peak_dd = snapshot.peak_drawdown
+
+        if lockfile_exists:
+            halt_trading, reduce_size = True, False
+            reason = f"Emergency lockfile exists ({self.risk_manager.lockfile_path.name}). Manual deletion required."
+        elif peak_dd >= self.risk_manager.max_dd_from_peak:
+            halt_trading, reduce_size = True, False
+            reason = f"Peak drawdown {peak_dd:.2%} >= limit {self.risk_manager.max_dd_from_peak:.2%}"
+        elif daily_dd >= self.risk_manager.daily_dd_halt:
+            halt_trading, reduce_size = True, False
+            reason = f"Daily drawdown {daily_dd:.2%} >= halt threshold {self.risk_manager.daily_dd_halt:.2%}"
+        elif daily_dd >= self.risk_manager.daily_dd_reduce:
+            halt_trading, reduce_size = False, True
+            reason = f"Daily drawdown {daily_dd:.2%} >= reduce threshold {self.risk_manager.daily_dd_reduce:.2%}"
+        else:
+            halt_trading, reduce_size = False, False
+            reason = "Drawdowns within safe thresholds"
+
+        return {
+            "halt_trading": halt_trading,
+            "reduce_size": reduce_size,
+            "reason": reason,
+        }
 
     def get_status_summary(self) -> Dict[str, Any]:
         """Return thread-safe system status dictionary for Telegram /status and /help."""
         pending_capital = self.risk_manager.pending_hitl_capital
         snapshot = self.position_tracker.get_snapshot(pending_hitl_capital=pending_capital)
         lockfile_exists = self.risk_manager.lockfile_path.exists()
+        risk_state = self._evaluate_risk_state(snapshot, lockfile_exists)
         return {
             "mode": self.mode,
-            "trading_halted": snapshot.trading_halted or lockfile_exists,
+            "trading_halted": snapshot.trading_halted or risk_state["halt_trading"],
             "lockfile_exists": lockfile_exists,
             "paused": self.is_paused(),
             "active_positions_count": len(snapshot.active_positions),
@@ -238,35 +294,20 @@ class MultiAgentOrchestrator:
         pending_capital = self.risk_manager.pending_hitl_capital
         snapshot = self.position_tracker.get_snapshot(pending_hitl_capital=pending_capital)
         lockfile_exists = self.risk_manager.lockfile_path.exists()
-        daily_dd = snapshot.current_drawdown
-        peak_dd = snapshot.peak_drawdown
-
-        if lockfile_exists:
-            halt_trading, reduce_size = True, False
-            reason = f"Emergency lockfile exists ({self.risk_manager.lockfile_path.name}). Manual deletion required."
-        elif peak_dd >= self.risk_manager.max_dd_from_peak:
-            halt_trading, reduce_size = True, False
-            reason = f"Peak drawdown {peak_dd:.2%} >= limit {self.risk_manager.max_dd_from_peak:.2%}"
-        elif daily_dd >= self.risk_manager.daily_dd_halt:
-            halt_trading, reduce_size = True, False
-            reason = f"Daily drawdown {daily_dd:.2%} >= halt threshold {self.risk_manager.daily_dd_halt:.2%}"
-        elif daily_dd >= self.risk_manager.daily_dd_reduce:
-            halt_trading, reduce_size = False, True
-            reason = f"Daily drawdown {daily_dd:.2%} >= reduce threshold {self.risk_manager.daily_dd_reduce:.2%}"
-        else:
-            halt_trading, reduce_size = False, False
-            reason = "Drawdowns within safe thresholds"
+        risk_state = self._evaluate_risk_state(snapshot, lockfile_exists)
+        halt_trading = risk_state["halt_trading"]
+        reduce_size = risk_state["reduce_size"]
 
         return {
             "current_equity": snapshot.current_equity,
             "cash": snapshot.cash,
-            "daily_drawdown": daily_dd,
-            "peak_drawdown": peak_dd,
+            "daily_drawdown": snapshot.current_drawdown,
+            "peak_drawdown": snapshot.peak_drawdown,
             "pending_hitl_capital": pending_capital,
             "circuit_breaker_active": reduce_size or halt_trading,
             "halt_trading": halt_trading,
             "reduce_size": reduce_size,
-            "reason": reason,
+            "reason": risk_state["reason"],
             "lockfile_exists": lockfile_exists,
             "lockfile_path": str(self.risk_manager.lockfile_path),
         }
@@ -448,13 +489,8 @@ class MultiAgentOrchestrator:
         symbol = alert.ticker.strip().upper()
         logger.info("Orchestrator received TradingView alert for %s (%s)", symbol, alert.action.upper())
 
-        # 1. Idempotency & 60-second (symbol, side) deduplication check
-        dup_reason = self._is_duplicate_or_debounced(alert)
-        if dup_reason:
-            logger.info("Duplicate signal suppressed for %s (%s)", symbol, dup_reason)
-            return {"status": "suppressed", "reason": dup_reason}
-
-        # 2. Get current system state
+        # 1. Get current system state and enforce halt/lockfile/pause gates BEFORE
+        # committing dedup keys so suppressed alerts can be retried after /resume.
         snapshot = self.position_tracker.get_snapshot(
             pending_hitl_capital=self.risk_manager.pending_hitl_capital
         )
@@ -469,6 +505,12 @@ class MultiAgentOrchestrator:
                 f"{html.escape(alert.action.upper())} {html.escape(symbol)}"
             )
             return {"status": "paused", "reason": "bot_paused"}
+
+        # 2. Idempotency & 60-second (symbol, side) deduplication check
+        dup_reason = self._is_duplicate_or_debounced(alert)
+        if dup_reason:
+            logger.info("Duplicate signal suppressed for %s (%s)", symbol, dup_reason)
+            return {"status": "suppressed", "reason": dup_reason}
 
         # 3. Technical agent evaluates alert
         tech_signal: TechnicalSignal = await self.tech_agent.process({"tv_alert": alert})
@@ -557,6 +599,15 @@ class MultiAgentOrchestrator:
                 "status": "rejected_by_hitl",
                 "details": status_label,
             }
+
+        # Final pre-execution kill-switch check in case /kill ran during the HITL window
+        if self.risk_manager.lockfile_path.exists():
+            self.risk_manager.release_capital(proposal.proposal_id)
+            logger.critical("Blocking approved order for %s: emergency lockfile detected before execution.", symbol)
+            await self.hitl_agent.notify(
+                f"🛑 <b>Execution Blocked (Kill Switch)</b>: {html.escape(proposal.side.value)} {html.escape(symbol)}"
+            )
+            return {"status": "rejected", "reason": "trading_halted"}
 
         # 9. Broker Execution (offloaded from event loop; ExecutionAgent releases capital lock)
         exec_result = await asyncio.to_thread(
