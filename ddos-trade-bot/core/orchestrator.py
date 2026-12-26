@@ -6,11 +6,12 @@ cycle from sensing to Telegram HITL and Alpaca execution.
 """
 
 import asyncio
+import html
 import logging
 import threading
 from collections import OrderedDict
 from datetime import datetime, timedelta
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -127,7 +128,189 @@ class MultiAgentOrchestrator:
         self._hmm_feature_cache: Dict[str, pd.DataFrame] = {}
         self._feature_cache_lock = threading.Lock()
         self._trading_lock = threading.Lock()
+        self._pause_lock = threading.Lock()
+        self._paused: bool = False
         self._hmm_trained: bool = False
+
+        # Wire decoupled Telegram command providers and control callbacks
+        self.hitl_agent.gateway.configure_callbacks(
+            status_provider=self.get_status_summary,
+            positions_provider=self.get_positions_summary,
+            risk_provider=self.get_risk_summary,
+            on_pause=self.pause_trading,
+            on_resume=self.resume_trading,
+            on_kill=self.activate_kill_switch,
+        )
+
+    def is_paused(self) -> bool:
+        """Return True if new trade alert ingestion is paused via /pause."""
+        with self._pause_lock:
+            return self._paused
+
+    def pause_trading(self) -> Dict[str, Any]:
+        """Pause acceptance of new trade alerts without halting monitoring/exits."""
+        with self._pause_lock:
+            self._paused = True
+        logger.info("Trading alert ingestion paused via control command.")
+        return {
+            "paused": True,
+            "lockfile_exists": self.risk_manager.lockfile_path.exists(),
+        }
+
+    def resume_trading(self) -> Dict[str, Any]:
+        """Resume acceptance of new trade alerts without silently deleting the emergency lockfile."""
+        with self._pause_lock:
+            self._paused = False
+        lockfile_exists = self.risk_manager.lockfile_path.exists()
+        if lockfile_exists:
+            logger.warning(
+                "Alerts unpaused, but emergency lockfile still exists at %s; new trades remain halted.",
+                self.risk_manager.lockfile_path,
+            )
+        else:
+            logger.info("Trading alert ingestion resumed via control command.")
+        return {
+            "paused": False,
+            "lockfile_exists": lockfile_exists,
+            "lockfile_path": str(self.risk_manager.lockfile_path),
+        }
+
+    def activate_kill_switch(self) -> Dict[str, Any]:
+        """Activate emergency kill switch: pause in memory first, then write lockfile atomically."""
+        import os
+        import tempfile
+
+        # Fail closed in memory immediately even if disk I/O fails
+        with self._pause_lock:
+            self._paused = True
+
+        lockfile = self.risk_manager.lockfile_path
+        tmp_path: Optional[str] = None
+        try:
+            lockfile.parent.mkdir(parents=True, exist_ok=True)
+            payload = (
+                f"HALTED: Emergency kill switch activated via Telegram /kill at "
+                f"{datetime.utcnow().isoformat()}Z\n"
+            )
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=lockfile.parent,
+                prefix=f".{lockfile.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                tmp_file.write(payload)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, lockfile)
+            tmp_path = None
+            logger.critical("EMERGENCY KILL SWITCH ACTIVATED: created lockfile %s", lockfile)
+            return {
+                "ok": True,
+                "halted": True,
+                "paused": True,
+                "lockfile_path": str(lockfile),
+            }
+        except Exception as exc:
+            logger.error("Failed to create emergency lockfile %s: %s", lockfile, exc)
+            return {
+                "ok": False,
+                "halted": False,
+                "paused": True,
+                "error": str(exc),
+                "lockfile_path": str(lockfile),
+            }
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _evaluate_risk_state(self, snapshot: Any, lockfile_exists: bool) -> Dict[str, Any]:
+        """Read-only circuit-breaker evaluation shared by /status and /risk."""
+        daily_dd = snapshot.current_drawdown
+        peak_dd = snapshot.peak_drawdown
+
+        if lockfile_exists:
+            halt_trading, reduce_size = True, False
+            reason = f"Emergency lockfile exists ({self.risk_manager.lockfile_path.name}). Manual deletion required."
+        elif peak_dd >= self.risk_manager.max_dd_from_peak:
+            halt_trading, reduce_size = True, False
+            reason = f"Peak drawdown {peak_dd:.2%} >= limit {self.risk_manager.max_dd_from_peak:.2%}"
+        elif daily_dd >= self.risk_manager.daily_dd_halt:
+            halt_trading, reduce_size = True, False
+            reason = f"Daily drawdown {daily_dd:.2%} >= halt threshold {self.risk_manager.daily_dd_halt:.2%}"
+        elif daily_dd >= self.risk_manager.daily_dd_reduce:
+            halt_trading, reduce_size = False, True
+            reason = f"Daily drawdown {daily_dd:.2%} >= reduce threshold {self.risk_manager.daily_dd_reduce:.2%}"
+        else:
+            halt_trading, reduce_size = False, False
+            reason = "Drawdowns within safe thresholds"
+
+        return {
+            "halt_trading": halt_trading,
+            "reduce_size": reduce_size,
+            "reason": reason,
+        }
+
+    def get_status_summary(self) -> Dict[str, Any]:
+        """Return thread-safe system status dictionary for Telegram /status and /help."""
+        pending_capital = self.risk_manager.pending_hitl_capital
+        snapshot = self.position_tracker.get_snapshot(pending_hitl_capital=pending_capital)
+        lockfile_exists = self.risk_manager.lockfile_path.exists()
+        risk_state = self._evaluate_risk_state(snapshot, lockfile_exists)
+        return {
+            "mode": self.mode,
+            "trading_halted": snapshot.trading_halted or risk_state["halt_trading"],
+            "lockfile_exists": lockfile_exists,
+            "paused": self.is_paused(),
+            "active_positions_count": len(snapshot.active_positions),
+            "pending_proposals_count": len(self.hitl_agent.gateway.pending_futures),
+            "hmm_trained": self._hmm_trained,
+            "alpaca_connected": bool(getattr(self.alpaca_client, "is_configured", False)),
+        }
+
+    def get_positions_summary(self) -> List[Dict[str, Any]]:
+        """Return thread-safe list of open position dicts for Telegram /positions."""
+        pending_capital = self.risk_manager.pending_hitl_capital
+        snapshot = self.position_tracker.get_snapshot(pending_hitl_capital=pending_capital)
+        return [
+            {
+                "symbol": pos.symbol,
+                "side": pos.side.value,
+                "shares": pos.shares,
+                "avg_entry_price": pos.avg_entry_price,
+                "current_price": pos.current_price,
+                "unrealized_pnl": pos.unrealized_pnl,
+                "unrealized_pnl_pct": pos.unrealized_pnl_pct,
+            }
+            for pos in snapshot.active_positions.values()
+        ]
+
+    def get_risk_summary(self) -> Dict[str, Any]:
+        """Return read-only risk metrics and circuit breaker status for Telegram /risk."""
+        pending_capital = self.risk_manager.pending_hitl_capital
+        snapshot = self.position_tracker.get_snapshot(pending_hitl_capital=pending_capital)
+        lockfile_exists = self.risk_manager.lockfile_path.exists()
+        risk_state = self._evaluate_risk_state(snapshot, lockfile_exists)
+        halt_trading = risk_state["halt_trading"]
+        reduce_size = risk_state["reduce_size"]
+
+        return {
+            "current_equity": snapshot.current_equity,
+            "cash": snapshot.cash,
+            "daily_drawdown": snapshot.current_drawdown,
+            "peak_drawdown": snapshot.peak_drawdown,
+            "pending_hitl_capital": pending_capital,
+            "circuit_breaker_active": reduce_size or halt_trading,
+            "halt_trading": halt_trading,
+            "reduce_size": reduce_size,
+            "reason": risk_state["reason"],
+            "lockfile_exists": lockfile_exists,
+            "lockfile_path": str(self.risk_manager.lockfile_path),
+        }
 
     async def initialize(self) -> None:
         """Initialize agents, reconcile broker state, and warm up HMM detector."""
@@ -306,19 +489,28 @@ class MultiAgentOrchestrator:
         symbol = alert.ticker.strip().upper()
         logger.info("Orchestrator received TradingView alert for %s (%s)", symbol, alert.action.upper())
 
-        # 1. Idempotency & 60-second (symbol, side) deduplication check
+        # 1. Get current system state and enforce halt/lockfile/pause gates BEFORE
+        # committing dedup keys so suppressed alerts can be retried after /resume.
+        snapshot = self.position_tracker.get_snapshot(
+            pending_hitl_capital=self.risk_manager.pending_hitl_capital
+        )
+        if snapshot.trading_halted or self.risk_manager.lockfile_path.exists():
+            logger.warning("Trading halted; rejecting TradingView alert for %s", symbol)
+            return {"status": "rejected", "reason": "trading_halted"}
+
+        if self.is_paused():
+            logger.info("Bot is paused; suppressing TradingView alert for %s", symbol)
+            await self.hitl_agent.notify(
+                f"⏸ <b>Alert Suppressed (Paused)</b>: "
+                f"{html.escape(alert.action.upper())} {html.escape(symbol)}"
+            )
+            return {"status": "paused", "reason": "bot_paused"}
+
+        # 2. Idempotency & 60-second (symbol, side) deduplication check
         dup_reason = self._is_duplicate_or_debounced(alert)
         if dup_reason:
             logger.info("Duplicate signal suppressed for %s (%s)", symbol, dup_reason)
             return {"status": "suppressed", "reason": dup_reason}
-
-        # 2. Get current system state
-        snapshot = self.position_tracker.get_snapshot(
-            pending_hitl_capital=self.risk_manager.pending_hitl_capital
-        )
-        if snapshot.trading_halted:
-            logger.warning("Trading halted; rejecting TradingView alert for %s", symbol)
-            return {"status": "rejected", "reason": "trading_halted"}
 
         # 3. Technical agent evaluates alert
         tech_signal: TechnicalSignal = await self.tech_agent.process({"tv_alert": alert})
@@ -368,6 +560,12 @@ class MultiAgentOrchestrator:
             "snapshot": snapshot,
         })
         if not risk_decision or not risk_decision.approved:
+            reasons = risk_decision.rejection_reasons if risk_decision else ["No risk decision"]
+            safe_reasons = "; ".join(html.escape(str(r)) for r in reasons) or "unspecified"
+            await self.hitl_agent.notify(
+                f"🛡️ <b>Risk Veto</b>: {html.escape(proposal.side.value)} {html.escape(symbol)}\n"
+                f"• <b>Reason</b>: {safe_reasons}"
+            )
             return {
                 "status": "vetoed_by_risk_guardian",
                 "reasons": risk_decision.rejection_reasons if risk_decision else [],
@@ -387,10 +585,29 @@ class MultiAgentOrchestrator:
 
         if not hitl_decision or hitl_decision.status not in (HITLStatus.APPROVED, HITLStatus.HALF_SIZE):
             self.risk_manager.release_capital(proposal.proposal_id)
+            status_label = hitl_decision.status.value if hitl_decision else "unknown"
+            if hitl_decision and hitl_decision.status in (
+                HITLStatus.PRICE_DRIFT_ABORT,
+                HITLStatus.TIMED_OUT,
+            ):
+                await self.hitl_agent.notify(
+                    f"⚠️ <b>HITL Aborted</b>: {html.escape(proposal.side.value)} {html.escape(symbol)}\n"
+                    f"• <b>Status</b>: <code>{html.escape(status_label)}</code>\n"
+                    f"• <b>By</b>: <code>{html.escape(str(hitl_decision.decided_by))}</code>"
+                )
             return {
                 "status": "rejected_by_hitl",
-                "details": hitl_decision.status.value if hitl_decision else "unknown",
+                "details": status_label,
             }
+
+        # Final pre-execution kill-switch check in case /kill ran during the HITL window
+        if self.risk_manager.lockfile_path.exists():
+            self.risk_manager.release_capital(proposal.proposal_id)
+            logger.critical("Blocking approved order for %s: emergency lockfile detected before execution.", symbol)
+            await self.hitl_agent.notify(
+                f"🛑 <b>Execution Blocked (Kill Switch)</b>: {html.escape(proposal.side.value)} {html.escape(symbol)}"
+            )
+            return {"status": "rejected", "reason": "trading_halted"}
 
         # 9. Broker Execution (offloaded from event loop; ExecutionAgent releases capital lock)
         exec_result = await asyncio.to_thread(
@@ -399,4 +616,19 @@ class MultiAgentOrchestrator:
 
         # 10. Update positions and state (offloaded from event loop)
         await asyncio.to_thread(self._supervise_sync)
+
+        if isinstance(exec_result, dict):
+            exec_status = str(exec_result.get("status", "unknown"))
+            lines = [
+                f"📦 <b>Execution Outcome</b>: {html.escape(proposal.side.value)} {html.escape(symbol)}",
+                f"• <b>Status</b>: <code>{html.escape(exec_status)}</code>",
+            ]
+            if exec_result.get("shares") is not None:
+                lines.append(f"• <b>Shares</b>: <code>{html.escape(str(exec_result.get('shares')))}</code>")
+            if exec_result.get("order_id"):
+                lines.append(f"• <b>Order ID</b>: <code>{html.escape(str(exec_result.get('order_id')))}</code>")
+            if exec_result.get("reason"):
+                lines.append(f"• <b>Reason</b>: {html.escape(str(exec_result.get('reason')))}")
+            await self.hitl_agent.notify("\n".join(lines))
+
         return exec_result
