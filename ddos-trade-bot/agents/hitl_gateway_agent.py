@@ -13,6 +13,16 @@ from hitl.telegram_bot import TelegramHITLGateway
 from core.state_models import TradeProposal, RiskDecision, HITLDecision, HITLStatus
 
 
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no", "")
+    return bool(value)
+
+
 class HITLGatewayAgent(BaseAgent):
     """Manages trader approval gateway."""
 
@@ -24,7 +34,9 @@ class HITLGatewayAgent(BaseAgent):
         timeout_seconds = int(hitl_cfg.get("approval_timeout_seconds", 300))
         max_slippage = float(hitl_cfg.get("max_slippage_pct", 0.003))
         poll_interval = float((hitl_cfg.get("telegram") or {}).get("poll_interval_seconds", 2.0))
-        self.require_confirmation_for_paper = bool(hitl_cfg.get("require_confirmation_for_paper", False))
+        self.require_confirmation_for_paper = _parse_bool(
+            hitl_cfg.get("require_confirmation_for_paper", False), default=False
+        )
         # Always require manual confirmation in live trading mode
         self.require_confirmation_for_live = True
 

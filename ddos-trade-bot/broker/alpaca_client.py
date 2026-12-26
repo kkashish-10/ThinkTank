@@ -6,6 +6,7 @@ Supports both paper trading and live trading modes with thread-safe data calls.
 """
 
 import logging
+import math
 import os
 import threading
 from datetime import datetime, timedelta
@@ -61,14 +62,26 @@ def _parse_timeframe(timeframe: Union[str, TimeFrame]) -> TimeFrame:
 
 
 def _estimate_lookback_days(tf: TimeFrame, limit: int) -> int:
-    """Scale lookback window by timeframe unit so intraday queries stay compact."""
+    """Scale lookback calendar days by limit * tf.amount and timeframe unit."""
+    amount = max(int(getattr(tf, "amount", 1) or 1), 1)
+    total_units = max(int(limit), 1) * amount
     unit = tf.unit
+
     if unit == TimeFrameUnit.Minute:
-        # ~390 trading minutes/day; pad generously for weekends/holidays
-        return max((limit // 200) + 5, 5)
-    if unit == TimeFrameUnit.Hour:
-        return max((limit // 4) + 5, 10)
-    return max(limit * 2, 10)
+        trading_days = total_units / 390.0
+    elif unit == TimeFrameUnit.Hour:
+        trading_days = total_units / 6.5
+    elif unit == TimeFrameUnit.Day:
+        trading_days = float(total_units)
+    elif unit == TimeFrameUnit.Week:
+        trading_days = total_units * 5.0
+    elif unit == TimeFrameUnit.Month:
+        trading_days = total_units * 21.0
+    else:
+        trading_days = float(total_units)
+
+    # Convert trading days to calendar days with weekend/holiday padding
+    return max(math.ceil(trading_days * 1.6) + 5, 10)
 
 
 def _to_datetime(value: Optional[Union[datetime, str]]) -> Optional[datetime]:

@@ -123,9 +123,10 @@ class MultiAgentOrchestrator:
         self.idempotency_ttl_seconds: int = 86400
         self.max_idempotency_keys: int = 10000
 
-        # Thread-safe cached HMM feature frame per symbol
+        # Thread-safe cached HMM feature frame per symbol and serialized trading client lock
         self._hmm_feature_cache: Dict[str, pd.DataFrame] = {}
         self._feature_cache_lock = threading.Lock()
+        self._trading_lock = threading.Lock()
         self._hmm_trained: bool = False
 
     async def initialize(self) -> None:
@@ -144,8 +145,9 @@ class MultiAgentOrchestrator:
         logger.info("MultiAgentOrchestrator online.")
 
     def _reconcile_sync(self) -> None:
-        """Run broker reconciliation inside a worker thread."""
-        asyncio.run(self.position_tracker.reconcile_with_alpaca())
+        """Run broker reconciliation serialized inside a worker thread."""
+        with self._trading_lock:
+            asyncio.run(self.position_tracker.reconcile_with_alpaca())
 
     def _execute_sync(
         self,
@@ -153,18 +155,20 @@ class MultiAgentOrchestrator:
         risk_decision: RiskDecision,
         hitl_decision: HITLDecision,
     ) -> Dict[str, Any]:
-        """Run blocking order submission inside a worker thread."""
-        return asyncio.run(
-            self.execution_agent.process({
-                "proposal": proposal,
-                "risk_decision": risk_decision,
-                "hitl_decision": hitl_decision,
-            })
-        )
+        """Run blocking order submission serialized inside a worker thread."""
+        with self._trading_lock:
+            return asyncio.run(
+                self.execution_agent.process({
+                    "proposal": proposal,
+                    "risk_decision": risk_decision,
+                    "hitl_decision": hitl_decision,
+                })
+            )
 
     def _supervise_sync(self) -> Any:
-        """Run blocking supervisor reconciliation inside a worker thread."""
-        return asyncio.run(self.supervisor_agent.process({}))
+        """Run blocking supervisor reconciliation serialized inside a worker thread."""
+        with self._trading_lock:
+            return asyncio.run(self.supervisor_agent.process({}))
 
     def train_hmm(self, symbol: Optional[str] = None, lookback_days: int = 450) -> bool:
         """Fetch real historical bars from Alpaca and train the HMM regime detector."""

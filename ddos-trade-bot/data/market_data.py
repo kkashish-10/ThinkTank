@@ -151,7 +151,9 @@ class MarketDataFetcher:
 
         results: Dict[str, pd.DataFrame] = {}
         for raw_symbol in symbols:
-            symbol = raw_symbol.strip().upper()
+            symbol = raw_symbol.strip().upper() if raw_symbol else ""
+            if not symbol:
+                raise ValueError("Each symbol in symbols must be a non-empty string")
             cache_key = (symbol, timeframe)
 
             if use_cache:

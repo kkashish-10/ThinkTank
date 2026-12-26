@@ -10,6 +10,7 @@ Enforces absolute veto power over signals. Implements:
 
 import os
 import logging
+import threading
 from datetime import datetime, date
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -48,32 +49,38 @@ class RiskManager:
         self.weekly_dd_halt: float = float(self.config.get('weekly_dd_halt', 0.07))
         self.max_dd_from_peak: float = float(self.config.get('max_dd_from_peak', 0.10))
         
-        # State tracking
+        # State tracking (thread-safe across event loop & worker threads)
         self.lockfile_path: Path = Path(self.config.get('lockfile_path', 'trading_halted.lock'))
         self.pending_reservations: Dict[str, float] = {}  # proposal_id -> reserved_notional
+        self._lock = threading.RLock()
         self.daily_trade_count: int = 0
         self.last_trade_date: Optional[date] = None
 
     @property
     def pending_hitl_capital(self) -> float:
         """Total capital currently locked in pending Telegram HITL proposals."""
-        return sum(self.pending_reservations.values())
+        with self._lock:
+            return sum(self.pending_reservations.values())
 
     def reserve_capital(self, proposal_id: str, notional_amount: float) -> None:
         """Lock capital for a pending Telegram HITL proposal."""
-        self.pending_reservations[proposal_id] = float(notional_amount)
+        with self._lock:
+            self.pending_reservations[proposal_id] = float(notional_amount)
+            total = sum(self.pending_reservations.values())
         logger.info(
             f"Reserved ${notional_amount:,.2f} for proposal {proposal_id}. "
-            f"Total locked: ${self.pending_hitl_capital:,.2f}"
+            f"Total locked: ${total:,.2f}"
         )
 
     def release_capital(self, proposal_id: str) -> None:
         """Release locked capital when proposal is rejected or times out."""
-        if proposal_id in self.pending_reservations:
-            amount = self.pending_reservations.pop(proposal_id)
+        with self._lock:
+            amount = self.pending_reservations.pop(proposal_id, None)
+            total = sum(self.pending_reservations.values()) if amount is not None else 0.0
+        if amount is not None:
             logger.info(
                 f"Released ${amount:,.2f} for proposal {proposal_id}. "
-                f"Total locked: ${self.pending_hitl_capital:,.2f}"
+                f"Total locked: ${total:,.2f}"
             )
 
     def check_circuit_breakers(
